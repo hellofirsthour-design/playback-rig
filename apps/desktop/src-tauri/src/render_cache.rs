@@ -24,6 +24,11 @@ fn fnv(h: &mut u64, bytes: &[u8]) {
 /// The render's name: the source file (path, size, modified time) and what was done to it.
 /// None if the file can't be read.
 pub fn key(path: &Path, sample_rate: u32, length: f64, semitones: f32) -> Option<String> {
+    key_salted(path, sample_rate, length, semitones, "")
+}
+
+/// Like `key`, for a render of part of a stem (e.g. a modulation): `salt` says which part.
+pub fn key_salted(path: &Path, sample_rate: u32, length: f64, semitones: f32, salt: &str) -> Option<String> {
     let m = std::fs::metadata(path).ok()?;
     let modified = m.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos();
     let mut h = 0xcbf29ce484222325u64;
@@ -34,6 +39,7 @@ pub fn key(path: &Path, sample_rate: u32, length: f64, semitones: f32) -> Option
     fnv(&mut h, &length.to_bits().to_le_bytes());
     fnv(&mut h, &semitones.to_bits().to_le_bytes());
     fnv(&mut h, &VERSION.to_le_bytes());
+    fnv(&mut h, salt.as_bytes());
     Some(format!("{h:016x}.rnd"))
 }
 

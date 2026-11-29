@@ -399,6 +399,8 @@ struct Loaded {
     length: u64,
     /// Waveform overview per stem: one byte (0-255) per 10 ms, base64.
     peaks: Vec<String>,
+    /// The song in the other keys its blocks modulate to.
+    layers: Vec<rig_engine::KeyLayer>,
 }
 
 const PEAKS_PER_SEC: u32 = 100;
@@ -499,6 +501,8 @@ struct AppState {
     drum_kit: Mutex<Option<(u32, rig_engine::drummer::Kit)>>,
     drum_loading: AtomicBool,
     drum_taps: Mutex<Vec<u64>>,
+    /// The modulation last seen playing (semitones), so the pad follows it once.
+    mod_semis: std::sync::atomic::AtomicI32,
     /// The APC mini's lights: its output port and what it's showing.
     lights: Mutex<Option<(midir::MidiOutputConnection, Option<Vec<apc::Light>>)>>,
 }
@@ -684,7 +688,9 @@ fn pad_update(state: &AppState) -> Result<(), String> {
     }
     let folder = s.pads_folder.clone().ok_or("Choose your pads folder in Setup → Pads first.")?;
     let chosen = *state.pad_choice.lock().unwrap();
-    let song_pc = state.song.lock().unwrap().as_ref().and_then(|l| song_key_pc(&l.file));
+    // A modulation moves the pad with the song (while it plays in the new key).
+    let semis = state.core.snapshot().filter(|x| x.playing).map_or(0, |x| x.semis);
+    let song_pc = state.song.lock().unwrap().as_ref().and_then(|l| song_key_pc(&l.file)).map(|pc| ((pc as i32 + semis).rem_euclid(12)) as u8);
     let pc = chosen.or(song_pc).ok_or("This song has no key. Pick a pad key, or set the song's key in Song → Song details.")?;
     if *state.pad_key.lock().unwrap() == Some(pc) {
         return Ok(());
@@ -1065,6 +1071,101 @@ fn even_peak(a: &StemAudio, peak: f32) -> StemAudio {
     StemAudio { channels: a.channels, data: a.data.iter().map(|v| v * k).collect::<Vec<_>>().into() }
 }
 
+/// The source ranges each key needs: (semitones, first frame, end frame). A modulated
+/// block needs its section; its lift needs the end of the block before it.
+fn layer_spec(song: &Song, arr: &Arrangement) -> Vec<(i32, u64, u64)> {
+    let mut spec: Vec<(i32, u64, u64)> = vec![];
+    let mut add = |s: i32, a: u64, b: u64| {
+        if s == 0 || b <= a {
+            return;
+        }
+        match spec.iter_mut().find(|x| x.0 == s) {
+            Some(x) => {
+                x.1 = x.1.min(a);
+                x.2 = x.2.max(b);
+            }
+            None => spec.push((s, a, b)),
+        }
+    };
+    for (i, it) in arr.items.iter().enumerate() {
+        let sec = &song.sections[it.section];
+        add(it.semis, sec.start, sec.end);
+        if it.lift > 0 && i > 0 {
+            let prev = &song.sections[arr.items[i - 1].section];
+            add(it.semis, prev.end.saturating_sub(it.lift).max(prev.start), prev.end);
+        }
+    }
+    spec.sort_by_key(|x| x.0);
+    spec
+}
+
+/// Whether these layers cover every range the arrangement needs.
+fn layers_cover(layers: &[rig_engine::KeyLayer], spec: &[(i32, u64, u64)]) -> bool {
+    spec.iter().all(|&(s, a, b)| {
+        layers.iter().any(|l| {
+            // Where the layer's audio runs out (a stem ends with the song, so the longest one).
+            let end = l.stems.iter().flatten().map(|x| l.start + x.frames()).max();
+            l.semis == s && l.start <= a && end.map_or(true, |e| e >= b)
+        })
+    })
+}
+
+/// Renders the song in each key its blocks modulate to (only the part that's needed, from
+/// the tracks as loaded: key and tempo change already in). Stems that keep their pitch
+/// play as recorded. Reuses `have` where it already covers a key; saved in the render
+/// cache like any other render.
+fn render_layers(file: &SongFile, folder: &Path, stems: &[StemAudio], song: &Song, arr: &Arrangement, sr: u32, have: &[rig_engine::KeyLayer]) -> Vec<rig_engine::KeyLayer> {
+    let spec = layer_spec(song, arr);
+    let pad = (sr as u64) * 2; // pitch shifting needs a run-up either side
+    spec.iter()
+        .map(|&(semis, a, b)| {
+            if let Some(l) = have.iter().find(|l| layers_cover(std::slice::from_ref(l), &[(semis, a, b)])) {
+                return l.clone();
+            }
+            let from = a.saturating_sub(pad);
+            let parts: Vec<Option<StemAudio>> = std::thread::scope(|sc| {
+                let hs: Vec<_> = file
+                    .stems
+                    .iter()
+                    .zip(stems.iter())
+                    .map(|(st, audio)| {
+                        let keep = file.keeps_pitch(&st.name);
+                        let path = folder.join(&st.file);
+                        sc.spawn(move || -> Option<StemAudio> {
+                            if keep {
+                                return None;
+                            }
+                            let ch = audio.channels.max(1);
+                            let end = (b + pad).min(audio.frames());
+                            if end <= from {
+                                return None;
+                            }
+                            let salt = format!("mod|{}|{semis}|{a}|{b}", file.transpose);
+                            let key = RENDERS.get().and_then(|d| render_cache::key_salted(&path, sr, file.stretch(), file.transpose as f32 + semis as f32, &salt).map(|k| (d, k)));
+                            if let Some((d, k)) = &key {
+                                if let Some(x) = render_cache::get(d, k) {
+                                    return Some(x);
+                                }
+                            }
+                            let slice = StemAudio { channels: ch, data: audio.data[(from as usize) * ch..(end as usize) * ch].to_vec().into() };
+                            let shifted = stretch::apply(&slice, sr, 1.0, semis as f32);
+                            // Drop the run-up before `a`; keep the run-out (tails ring into it).
+                            let skip = ((a - from) as usize) * ch;
+                            let out = StemAudio { channels: ch, data: shifted.data[skip.min(shifted.data.len())..].to_vec().into() };
+                            if let Some((d, k)) = &key {
+                                render_cache::put(d, k, &out);
+                            }
+                            Some(out)
+                        })
+                    })
+                    .collect();
+                hs.into_iter().map(|h| h.join().unwrap_or(None)).collect()
+            });
+            rig_engine::KeyLayer { semis, start: a, stems: parts }
+        })
+        .collect()
+}
+
 /// Where rendered stems are kept (see render_cache); set when the app starts.
 static RENDERS: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 
@@ -1221,7 +1322,8 @@ fn load(folder: &Path, sample_rate: u32, channels: usize) -> Result<Loaded, Stri
         let keep: Vec<String> = file.stems.iter().filter_map(|st| render_cache::key(&folder.join(&st.file), sample_rate, file.stretch(), if file.keeps_pitch(&st.name) { 0.0 } else { file.transpose as f32 })).collect();
         render_cache::trim(dir, render_cache::CAP, &keep);
     }
-    Ok(Loaded { folder: folder.to_path_buf(), file, song, arr, stems, sample_rate, length, peaks })
+    let layers = render_layers(&file, folder, &stems, &song, &arr, sample_rate, &[]);
+    Ok(Loaded { folder: folder.to_path_buf(), file, song, arr, stems, sample_rate, length, peaks, layers })
 }
 
 /// Cuts the guide by section, so it calls whatever section actually comes next.
@@ -1254,6 +1356,7 @@ fn mix_commands(settings: &Settings, l: &Loaded, ch: usize) -> Vec<Command> {
 
 fn make_engine(settings: &Settings, l: &Loaded, ch: usize) -> Result<Engine, String> {
     let mut e = Engine::new(l.song.clone(), l.arr.clone(), l.stems.clone(), ch)?;
+    e.set_layers(l.layers.clone());
     e.handle(Command::SetCountIn(settings.count_in));
     for c in mix_commands(settings, l, ch) {
         e.handle(c);
@@ -1617,6 +1720,9 @@ struct BlockView {
     /// The block fades out early: (start, length) in bars.
     fade_out: Option<(f64, f64)>,
     note: String,
+    /// Modulation: semitones from the song's key, and the lift into it (beats).
+    semis: i32,
+    lift: f64,
 }
 
 #[derive(Serialize)]
@@ -1746,6 +1852,8 @@ impl SongView {
                         .collect(),
                     fade_out: it.fade_out.map(|(s, n)| (s as f64 / bar, n as f64 / bar)),
                     note,
+                    semis: it.semis,
+                    lift: (it.lift as f64 / l.song.frames_per_beat() * 4.0).round() / 4.0,
                 })
                 .collect(),
             has_click: l.file.stems.iter().any(|s| songfile::is_click(&s.name)),
@@ -2028,6 +2136,13 @@ fn status(app: AppHandle, state: State<'_, AppState>) -> Status {
                 let r = s.click_route.unwrap_or_else(|| songfile::default_route("click", ch));
                 drum_send(&state.core, rig_engine::drummer::DrumCmd::Click(true, s.click_gain, r));
             }
+        }
+    }
+    // A modulation: the pad follows the new key.
+    {
+        let semis = snapshot.filter(|x| x.playing).map_or(0, |x| x.semis);
+        if state.mod_semis.swap(semis, Ordering::Relaxed) != semis && *state.pad_on.lock().unwrap() {
+            let _ = pad_update(&state);
         }
     }
     update_lights(&state);
@@ -2668,7 +2783,26 @@ fn set_transition(state: State<'_, AppState>, transition: Transition, ending: Op
 /// Saves a new arrangement. While playing it is swapped in live: `keep` is the
 /// new index of the block that's playing, so playback carries on from there.
 #[tauri::command]
-fn set_arrangement(state: State<'_, AppState>, blocks: Vec<Block>, keep: Option<usize>) -> Result<AppView, String> {
+async fn set_arrangement(state: State<'_, AppState>, blocks: Vec<Block>, keep: Option<usize>) -> Result<AppView, String> {
+    // A modulation needs the song in the new key: render what isn't there yet (stopped only).
+    let todo = {
+        let song = state.song.lock().unwrap();
+        let l = song.as_ref().ok_or("Load a song first.")?;
+        let mut file = l.file.clone();
+        file.arrangement = blocks.clone();
+        let (s, arr) = file.build(l.sample_rate, l.length)?;
+        let spec = layer_spec(&s, &arr);
+        (!layers_cover(&l.layers, &spec)).then(|| (file, l.folder.clone(), l.stems.clone(), s, arr, l.sample_rate, l.layers.clone()))
+    };
+    if let Some((file, folder, stems, s, arr, sr, have)) = todo {
+        if state.core.playing() {
+            return Err("Stop playback to change a section's key (the new key is rendered first).".into());
+        }
+        let layers = tauri::async_runtime::spawn_blocking(move || render_layers(&file, &folder, &stems, &s, &arr, sr, &have)).await.map_err(|e| e.to_string())?;
+        if let Some(l) = state.song.lock().unwrap().as_mut() {
+            l.layers = layers;
+        }
+    }
     if !state.core.playing() {
         return edit_song(&state, |f| f.arrangement = blocks);
     }
@@ -3733,6 +3867,7 @@ fn main() {
                 drum_kit: Mutex::new(None),
                 drum_loading: AtomicBool::new(false),
                 drum_taps: Mutex::new(vec![]),
+                mod_semis: std::sync::atomic::AtomicI32::new(0),
             });
             drum_kit_install(app.handle());
             {
@@ -3826,6 +3961,61 @@ mod tests {
         }
     }
 
+    /// Renders a modulation demo: RIG_SONG=<song folder> RIG_OUT=<folder> RIG_AT=<block name>.
+    #[test]
+    #[ignore]
+    fn render_modulation_demo() {
+        let folder = std::path::PathBuf::from(std::env::var("RIG_SONG").unwrap());
+        let out = std::env::var("RIG_OUT").unwrap();
+        let at = std::env::var("RIG_AT").unwrap();
+        let sr = 48_000;
+        let base = load(&folder, sr, 2).unwrap();
+        let only = std::env::var("RIG_ONLY").ok();
+        for (name, semis, lift) in [("up a half step, lift 2 beats", 1, 2.0), ("up a half step, no lift", 1, 0.0), ("up a whole step, lift 2 beats", 2, 2.0), ("no change", 0, 0.0)] {
+            if only.as_deref().is_some_and(|o| !name.contains(o)) {
+                continue;
+            }
+            let mut file = base.file.clone();
+            let k = file.arrangement.iter().position(|b| b.section == at).expect("block");
+            for b in file.arrangement[k..].iter_mut() {
+                b.semis = semis;
+            }
+            file.arrangement[k].lift = lift;
+            let (song, arr) = file.build(sr, base.length).unwrap();
+            let t = std::time::Instant::now();
+            let layers = render_layers(&file, &folder, &base.stems, &song, &arr, sr, &[]);
+            eprintln!("{name}: rendered the new key in {:?}", t.elapsed());
+            let l = Loaded { folder: folder.clone(), file: file.clone(), song: song.clone(), arr: arr.clone(), stems: base.stems.clone(), sample_rate: sr, length: base.length, peaks: vec![], layers };
+            let mut e = make_engine(&Settings::default(), &l, 2).unwrap();
+            for (i, st) in file.stems.iter().enumerate() {
+                if songfile::is_click(&st.name) || songfile::is_guide(&st.name) {
+                    e.handle(Command::SetStemMute(i, true));
+                }
+            }
+            e.handle(Command::SetClick(false));
+            e.handle(Command::SetCountIn(false));
+            // From two blocks before the change to 8 bars after it.
+            e.handle(Command::Locate(k.saturating_sub(2)));
+            e.handle(Command::Play);
+            let bar = song.frames_per_bar() as usize;
+            let before: usize = (k.saturating_sub(2)..k).map(|i| song.sections[arr.items[i].section].len() as usize).sum();
+            let total = before + 8 * bar;
+            let mut buf = vec![0f32; total * 2];
+            for c in buf.chunks_mut(512 * 2) {
+                e.process(c);
+            }
+            let peak = buf.iter().fold(0f32, |m, x| m.max(x.abs()));
+            let g = 0.89 / peak.max(1e-6);
+            let spec = hound::WavSpec { channels: 2, sample_rate: sr, bits_per_sample: 16, sample_format: hound::SampleFormat::Int };
+            let mut w = hound::WavWriter::create(format!("{out}/{name}.wav"), spec).unwrap();
+            for x in buf {
+                w.write_sample((x * g * 32767.0) as i16).unwrap();
+            }
+            w.finalize().unwrap();
+            eprintln!("{name}: change at {:.1} s", before as f64 / sr as f64);
+        }
+    }
+
     #[test]
     fn a_crash_mid_song_comes_back_but_a_normal_quit_does_not() {
         let mid = Session { song: Some("/set/Worthy".into()), item: 4, playing: true, clean: false };
@@ -3833,6 +4023,27 @@ mod tests {
         assert_eq!(Session { clean: true, ..mid.clone() }.recovered(), None, "quit normally");
         assert_eq!(Session { playing: false, ..mid.clone() }.recovered(), None, "was stopped: the song comes back on its own");
         assert_eq!(Session::default().recovered(), None);
+    }
+
+    #[test]
+    fn a_modulation_renders_only_the_part_it_needs() {
+        use rig_engine::{ArrItem, Section};
+        let mut song = Song { name: "T".into(), sample_rate: 1000, bpm: 60.0, beats_per_bar: 4, offset: 0, length: 40000, sections: vec![], stems: vec![], guide_stem: None, calls: vec![], beat_frames: vec![] };
+        for (i, n) in ["Verse", "Bridge", "Chorus", "Tag"].iter().enumerate() {
+            song.sections.push(Section { name: n.to_string(), start: i as u64 * 10000, end: (i as u64 + 1) * 10000 });
+        }
+        let mut arr = Arrangement { items: (0..4).map(ArrItem::new).collect() };
+        assert!(layer_spec(&song, &arr).is_empty(), "no modulation, nothing to render");
+        arr.items[2].semis = 1;
+        arr.items[2].lift = 2000;
+        arr.items[3].semis = 1;
+        // Chorus and Tag up a half step, plus the bridge's last 2000 frames for the lift.
+        assert_eq!(layer_spec(&song, &arr), vec![(1, 18000, 40000)]);
+        let layer = |start, len| rig_engine::KeyLayer { semis: 1, start, stems: vec![Some(StemAudio::mono(vec![0.0; len])), None] };
+        assert!(layers_cover(&[layer(18000, 22000)], &layer_spec(&song, &arr)));
+        assert!(!layers_cover(&[layer(20000, 20000)], &layer_spec(&song, &arr)), "the lift isn't there");
+        arr.items[3].semis = 3; // a second modulation later
+        assert_eq!(layer_spec(&song, &arr), vec![(1, 18000, 30000), (3, 30000, 40000)]);
     }
 
     #[test]
@@ -3884,6 +4095,7 @@ mod tests {
             drum_kit: Mutex::new(None),
             drum_loading: AtomicBool::new(false),
             drum_taps: Mutex::new(vec![]),
+            mod_semis: std::sync::atomic::AtomicI32::new(0),
         }
     }
 
@@ -4368,7 +4580,7 @@ mod tests {
         let mut f = SongFile { name: "S".into(), bpm: 120.0, beats_per_bar: 4, key: "A".into(), markers: vec![songfile::Marker { name: "Top".into(), bar: 1 }], ..Default::default() };
         f.stems = vec![];
         let (song, arr) = f.build(48_000, 48_000 * 10).unwrap();
-        *st.song.lock().unwrap() = Some(Loaded { folder, file: f, song, arr, stems: vec![], sample_rate: 48_000, length: 48_000 * 10, peaks: vec![] });
+        *st.song.lock().unwrap() = Some(Loaded { folder, file: f, song, arr, stems: vec![], sample_rate: 48_000, length: 48_000 * 10, peaks: vec![], layers: vec![] });
         let s4 = st.clone();
         let v = finishes(move || view(&s4));
         assert_eq!(v.pads.song_key.as_deref(), Some("A"));
@@ -4425,7 +4637,7 @@ mod tests {
         let spec = clicksong::Spec { name: "M".into(), bpm: 60.0, beats_per_bar: 4, key: "E".into(), sections: vec![("Intro".into(), 2), ("Verse".into(), 2), ("Chorus".into(), 2)], guide: false };
         let (a, _) = clicksong::create(&root, &spec, &|_: &str| Some(vec![0.2f32; 4000])).unwrap();
         let mut l = load(&a, 48_000, 2).unwrap();
-        let blk = |n: &str| Block { section: n.into(), muted: vec![], trims: vec![], note: String::new() };
+        let blk = |n: &str| Block { section: n.into(), muted: vec![], trims: vec![], note: String::new(), semis: 0, lift: 0.0 };
         l.file.arrangement = vec![blk("Intro"), blk("Verse"), blk("Chorus")];
         assert!(l.song.sections.iter().any(|s| s.name == "Verse"), "sections: {:?}", l.song.sections.iter().map(|s| &s.name).collect::<Vec<_>>());
         assert_eq!(arr_index(&l, 1), Some(1));
@@ -4436,7 +4648,7 @@ mod tests {
         l.file.transition.mode = songfile::TransitionMode::Segue;
         assert_eq!(medley_exit(&l), arr_index(&l, 1));
         // A block naming a section the song doesn't have is skipped by the engine.
-        l.file.arrangement.insert(0, Block { section: "Nope".into(), muted: vec![], trims: vec![], note: String::new() });
+        l.file.arrangement.insert(0, Block { section: "Nope".into(), muted: vec![], trims: vec![], note: String::new(), semis: 0, lift: 0.0 });
         assert_eq!(arr_index(&l, 0), None);
         assert_eq!(arr_index(&l, 2), Some(1));
         // Blend lengths at 60 BPM, 48 kHz.

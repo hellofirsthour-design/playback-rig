@@ -2,7 +2,7 @@
 //! locks or blocks. Commands come in through `handle`, which the host calls from
 //! the audio thread after draining a lock-free queue.
 
-use crate::model::{Arrangement, Route, Section, Song, StemAudio, StemInfo};
+use crate::model::{Arrangement, KeyLayer, Route, Section, Song, StemAudio, StemInfo};
 use serde::{Deserialize, Serialize};
 
 /// When a queued jump happens.
@@ -109,6 +109,8 @@ pub struct Snapshot {
     pub bpm: f64,
     /// The tracks are fading or faded out ("Fade out now"); the click carries on.
     pub tracks_out: bool,
+    /// The key the tracks are playing in now, in semitones from the song's key (modulation).
+    pub semis: i32,
 }
 
 struct Pending {
@@ -129,10 +131,20 @@ struct ClickVoice {
     left: u32,
 }
 
+/// Frames a key change crossfades over (about 5 ms at 48 kHz).
+const KEY_XF: u32 = 240;
+
 pub struct Engine {
     song: Song,
     arr: Arrangement,
     stems: Vec<StemAudio>,
+    /// The song in other keys, for modulated blocks; the key sounding now and the ring-out's.
+    layers: Vec<KeyLayer>,
+    cur_semis: i32,
+    tail_semis: i32,
+    /// A key change crossfades over a few ms: the key it came from and frames left.
+    xf_semis: i32,
+    xf_left: u32,
     mix: Vec<StemInfo>,
     channels: usize,
     sr: f32,
@@ -243,6 +255,11 @@ impl Engine {
             song,
             arr,
             stems,
+            layers: vec![],
+            cur_semis: 0,
+            tail_semis: 0,
+            xf_semis: 0,
+            xf_left: 0,
             mix,
             channels,
             sr,
@@ -502,6 +519,44 @@ impl Engine {
         &self.song.sections[self.arr.items[item].section]
     }
 
+    /// The song in the other keys its blocks modulate to (made off the audio thread).
+    /// Returns the old ones, to be dropped elsewhere.
+    pub fn set_layers(&mut self, layers: Vec<KeyLayer>) -> Vec<KeyLayer> {
+        std::mem::replace(&mut self.layers, layers)
+    }
+
+    /// The key the tracks play in at this point: the block's own, or the next block's
+    /// during its lift (only when it comes next as planned).
+    fn semis_now(&self) -> i32 {
+        let it = &self.arr.items[self.item];
+        let next = self.item + 1;
+        if self.pending.is_none() && !self.vamp && next < self.arr.items.len() {
+            let n = &self.arr.items[next];
+            if n.lift > 0 && n.semis != it.semis && self.fpos + n.lift >= self.block_len(self.item) {
+                return n.semis;
+            }
+        }
+        it.semis
+    }
+
+    /// One frame of a stem in a key: from its layer, or as recorded (the song's key, a stem
+    /// that keeps its pitch, or past the layer's end).
+    #[inline]
+    fn stem_frame(&self, i: usize, src: u64, semis: i32) -> (f32, f32) {
+        if semis != 0 {
+            for l in self.layers.iter() {
+                if l.semis == semis && src >= l.start {
+                    if let Some(Some(a)) = l.stems.get(i) {
+                        if src - l.start < a.frames() {
+                            return a.frame(src - l.start);
+                        }
+                    }
+                }
+            }
+        }
+        self.stems[i].frame(src)
+    }
+
     /// How long a block plays: its section, or less if it fades out early.
     fn block_len(&self, item: usize) -> u64 {
         let len = self.section(item).len();
@@ -591,6 +646,7 @@ impl Engine {
 
     fn start_tail(&mut self, len: u64) {
         self.tail_src = self.section(self.item).start + self.fpos;
+        self.tail_semis = self.cur_semis;
         self.tail_len = len;
         self.tail_left = len;
         self.tail_gains.copy_from_slice(&self.gains);
@@ -614,7 +670,7 @@ impl Engine {
             if g == 0.0 {
                 continue;
             }
-            let (l, r) = self.stems[i].frame(self.tail_src);
+            let (l, r) = self.stem_frame(i, self.tail_src, self.tail_semis);
             let s = &mut self.hp[i];
             let yl = b0 * l + b1 * s[0] + b2 * s[1] - a1 * s[2] - a2 * s[3];
             let yr = b0 * r + b1 * s[4] + b2 * s[5] - a1 * s[6] - a2 * s[7];
@@ -950,6 +1006,18 @@ impl Engine {
             // Last 1024 frames of the entry: crossfade into the song's own audio.
             let pre_x = if self.pre_on { ((self.pre_pos + 1024).saturating_sub(pre_len)) as f32 / 1024.0 } else { 1.0 };
 
+            // The key: on a modulation the old key's ring-out stops quickly so it can't clash.
+            let semis = self.semis_now();
+            if semis != self.cur_semis {
+                self.xf_semis = self.cur_semis;
+                self.xf_left = KEY_XF;
+                self.cur_semis = semis;
+                let short = (0.03 * self.sr) as u64;
+                if self.tail_left > short {
+                    self.tail_len = self.tail_len * short / self.tail_left.max(1);
+                    self.tail_left = short;
+                }
+            }
             // Stems.
             let src = self.section(self.item).start + self.fpos;
             for i in 0..self.stems.len() {
@@ -971,8 +1039,13 @@ impl Engine {
                         Some(gs) => self.stems[i].frame(gs),
                         None => (0.0, 0.0),
                     }
+                } else if self.xf_left > 0 {
+                    let k = self.xf_left as f32 / KEY_XF as f32;
+                    let (al, ar) = self.stem_frame(i, src, self.xf_semis);
+                    let (bl, br) = self.stem_frame(i, src, semis);
+                    (al * k + bl * (1.0 - k), ar * k + br * (1.0 - k))
                 } else {
-                    self.stems[i].frame(src)
+                    self.stem_frame(i, src, semis)
                 };
                 if self.pre_on {
                     if let Some(p) = self.prelude.as_ref() {
@@ -989,6 +1062,9 @@ impl Engine {
                 Self::write(out, base, ch, self.mix[i].route, ol, or);
             }
 
+            if self.xf_left > 0 {
+                self.xf_left -= 1;
+            }
             // Ring-out from a jump: the sustained parts carry on from where they left.
             self.tail_frame(out, base, master * tracks * settle);
 
@@ -1052,6 +1128,7 @@ impl Engine {
             bars_left: ((end - pos) / bpb.max(1) as f64).max(0.0),
             bpm: self.song.bpm_at(src),
             tracks_out: self.track_fade.is_some(),
+            semis: self.cur_semis,
         }
     }
 }
@@ -1772,6 +1849,34 @@ mod tests {
             ("Loop", Rhythm), ("Bass", Rhythm), ("Synth Bass", Rhythm), ("AG", Rhythm), ("Keys 1", Sustain), ("Pad", Sustain), ("EG 2", Sustain), ("Strings", Sustain), ("Organ", Sustain), ("FX", Sustain), ("Piano", Sustain)] {
             assert_eq!(stem_role(n), r, "{n}");
         }
+    }
+
+    #[test]
+    fn a_modulated_block_plays_its_key_with_the_lift_before_it() {
+        // A, then B up 2 with a 1000-frame lift, then C back home. The +2 layer is the ramp
+        // made negative, so every frame shows which key it came from.
+        let mut e = rig_with(|a| {
+            a.items[1].semis = 2;
+            a.items[1].lift = 1000;
+        });
+        let up: Vec<f32> = (0..24000).map(|i| -(i as f32)).collect();
+        e.set_layers(vec![KeyLayer { semis: 2, start: 0, stems: vec![Some(StemAudio::mono(up))] }]);
+        e.handle(Command::Play);
+        let out = run(&mut e, 24000);
+        assert_eq!(out[0][6500], 6500.0, "A in the song's key");
+        assert_eq!(out[0][7500], -7500.0, "the lift: A's last 1000 frames already up");
+        assert_eq!(out[0][12000], -12000.0, "B up");
+        assert_eq!(out[0][17000], 17000.0, "C back in the song's key");
+    }
+
+    #[test]
+    fn a_stem_that_keeps_its_pitch_plays_as_recorded_in_a_modulated_block() {
+        let mut e = rig_with(|a| a.items[1].semis = 1);
+        e.set_layers(vec![KeyLayer { semis: 1, start: 8000, stems: vec![None] }]);
+        e.handle(Command::Play);
+        let out = run(&mut e, 12000);
+        assert_eq!(out[0][10000], 10000.0);
+        assert_eq!(e.snapshot().semis, 1, "the screen is told the key changed");
     }
 
     #[test]

@@ -219,12 +219,29 @@ pub struct ArrItem {
     /// `length` and the block ends there (e.g. a long ending cut short).
     #[serde(default)]
     pub fade_out: Option<(u64, u64)>,
+    /// Modulation: semitones from the song's key for this block (0 = the song's key).
+    #[serde(default)]
+    pub semis: i32,
+    /// The lift into a modulation: the block before this one plays its last `lift` frames
+    /// in this block's key already (when this block comes next as planned).
+    #[serde(default)]
+    pub lift: u64,
 }
 
 impl ArrItem {
     pub fn new(section: usize) -> Self {
-        ArrItem { section, muted_stems: vec![], trims: vec![], fade_out: None }
+        ArrItem { section, muted_stems: vec![], trims: vec![], fade_out: None, semis: 0, lift: 0 }
     }
+}
+
+/// The song's audio in another key, for modulated blocks: each stem from `start` (source
+/// frame) on, as far as it goes. None for a stem that keeps its pitch (click, guide, FX):
+/// it plays as recorded.
+#[derive(Clone)]
+pub struct KeyLayer {
+    pub semis: i32,
+    pub start: u64,
+    pub stems: Vec<Option<StemAudio>>,
 }
 
 /// The order sections play in. Repeats are just repeated items.

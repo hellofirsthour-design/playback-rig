@@ -731,3 +731,12 @@ body.live-mode .bar .lcd { display: none }
 @media (max-width: 1250px) { .drumcards { grid-template-columns: 1fr 1fr auto; } .drumcards .ccard:nth-child(3) { display: none } }
 .drumcards .dgo.on { background: var(--go); border-color: var(--go); color: #111 }
 .drumcards .dgo { width: 100% }
+
+/* Modulation */
+.bkey, .tkey { position: absolute; top: 7px; right: 9px; font: 700 10px var(--f-mono); color: var(--cue); background: color-mix(in srgb, var(--cue) 14%, transparent); border-radius: 4px; padding: 1px 5px; opacity: .6 }
+.bkey.start, .tkey.start { opacity: 1; box-shadow: 0 0 0 1px var(--cue) }
+.blk .nm .bkey { position: static; display: inline-block; margin-left: 6px; vertical-align: 2px; text-transform: none }
+.keypop { position: fixed; z-index: 40; width: 290px; background: var(--panel); border: 1px solid var(--line-2); border-radius: 12px; padding: 12px; display: grid; gap: 8px; box-shadow: 0 10px 40px rgba(0,0,0,.5) }
+.keypop .krow { display: flex; align-items: center; gap: 8px }
+.keypop .kval { flex: 1; text-align: center; font: 800 16px var(--f-mono) }
+#lvKey.mod { color: var(--cue) }

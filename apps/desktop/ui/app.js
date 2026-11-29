@@ -57,8 +57,11 @@
     return (m[3] ? MINOR : MAJOR)[i];
   }
   const copyTrims = b => (b.trims || []).map(t => ({ ...t }));
-  const strip = bs => bs.map(b => ({ section: b.section, muted: [...b.muted], trims: copyTrims(b), note: b.note || '' }));
-  const withUid = bs => bs.map(b => ({ uid: uidSeq++, section: b.section, muted: [...b.muted], trims: copyTrims(b), fade_out: b.fade_out || null, note: b.note || '' }));
+  // A modulated block's key: "+1 · F" (relative to the song's key as played).
+  const modLabel = semis => { const s = V && V.song; if (!s || !semis) return ''; return `${semis > 0 ? '+' : ''}${semis} · ${keyName(s.key, (s.transpose || 0) + semis)}`; };
+  const copyBlocks = () => blocks.map(b => ({ ...b, muted: [...b.muted], trims: copyTrims(b) }));
+  const strip = bs => bs.map(b => ({ section: b.section, muted: [...b.muted], trims: copyTrims(b), note: b.note || '', semis: b.semis || 0, lift: b.lift || 0 }));
+  const withUid = bs => bs.map(b => ({ uid: uidSeq++, section: b.section, muted: [...b.muted], trims: copyTrims(b), fade_out: b.fade_out || null, note: b.note || '', semis: b.semis || 0, lift: b.lift || 0 }));
 
   function secColor(name) {
     const n = name.toLowerCase();
@@ -296,6 +299,7 @@
       const tags = (o.b.trims && o.b.trims.length ? '✂' : '') + (o.b.fade_out ? ' fade' : '');
       if (tags) t.append(el('span', 'tags', tags.trim()));
       if (o.b.note) t.append(el('span', 'tnote', o.b.note));
+      if (o.b.semis) { const k = el('span', 'tkey' + (o.i > 0 && (blocks[o.i - 1] || {}).semis !== o.b.semis ? ' start' : ''), modLabel(o.b.semis)); k.title = o.b.lift ? `Key change, starting ${o.b.lift} beats early` : 'Key change'; t.append(k); }
       t.append(el('i', 'tprog'));
       t.onclick = () => send({ type: 'Goto', block: o.i });
       box.append(t);
@@ -622,7 +626,9 @@
   const keyLabel = (s, t) => s.key ? keyName(s.key, t) : (t ? (t > 0 ? '+' : '') + t : '—');
   function showKey() {
     const s = V && V.song, pend = !!s && keyTarget != null && keyTarget !== s.transpose;
-    $('#lvKey').textContent = s ? keyLabel(s, pend ? keyTarget : s.transpose) : '—';
+    const mod = snap && snap.playing ? (snap.semis || 0) : 0;
+    $('#lvKey').textContent = s ? keyLabel(s, (pend ? keyTarget : s.transpose) + (pend ? 0 : mod)) : '—';
+    $('#lvKey').classList.toggle('mod', !pend && mod !== 0);
     $('#lvKey').classList.toggle('pending', pend);
     $('#lvKeyFrom').textContent = pend ? `from ${keyLabel(s, s.transpose)}` : '';
     $('#lvKeyApply').hidden = $('#lvKeyCancel').hidden = !pend;
@@ -913,26 +919,68 @@
     const L = layout();
     L.forEach(o => {
       const d = el('div', 'blk'); d.dataset.i = o.i; d.style.setProperty('--c', secColor(o.b.section));
-      d.style.width = Math.max(96, o.b.section.length * 11 + 28, Math.min(220, o.sec.bars * 7)) + 'px';
+      d.style.width = Math.max(96, o.b.section.length * 11 + 28 + (o.b.semis ? 78 + (o.b.lift ? 22 : 0) : 0), Math.min(220, o.sec.bars * 7)) + 'px';
       d.append(el('div', 'prog'), el('div', 'nm', o.b.section));
       if (o.b.note) d.append(el('div', 'note', o.b.note));
       d.append(el('div', 'sub', `${o.sec.bars < 0.95 ? 'pickup' : Math.round(o.sec.bars) + ' bars'}${o.b.muted.length ? ' · no ' + o.b.muted.join(', ') : ''}`));
       d.append(el('span', 'num', String(o.i + 1)));
+      if (o.b.semis) { const k = el('span', 'bkey' + (o.i > 0 && (blocks[o.i - 1] || {}).semis !== o.b.semis ? ' start' : ''), modLabel(o.b.semis) + (o.b.lift ? ` ↑${o.b.lift}` : '')); k.title = o.b.lift ? `Key change, starting ${o.b.lift} beats early` : 'Key change'; d.querySelector('.nm').append(k); }
       const tools = el('div', 'tools');
+      const ky = el('button', null, '♯'); ky.title = 'Modulate from here (change key)'; ky.setAttribute('aria-label', 'Change key from here');
+      ky.onpointerdown = e => e.stopPropagation();
+      ky.onclick = e => { e.stopPropagation(); editKey(d, o.i); };
       const dup = el('button', null, '⧉'); dup.title = 'Play this section twice'; dup.setAttribute('aria-label', 'Duplicate');
       dup.onpointerdown = e => e.stopPropagation();
-      dup.onclick = e => { e.stopPropagation(); const nb = blocks.slice(); nb.splice(o.i + 1, 0, { uid: uidSeq++, section: o.b.section, muted: [...o.b.muted], trims: copyTrims(o.b), note: '' }); commit(nb); };
+      dup.onclick = e => { e.stopPropagation(); const nb = blocks.slice(); nb.splice(o.i + 1, 0, { uid: uidSeq++, section: o.b.section, muted: [...o.b.muted], trims: copyTrims(o.b), note: '', semis: o.b.semis || 0, lift: 0 }); commit(nb); };
       const x = el('button', null, '✕'); x.title = 'Remove from the arrangement'; x.setAttribute('aria-label', 'Remove');
       x.onpointerdown = e => e.stopPropagation();
       x.onclick = e => { e.stopPropagation(); commit(blocks.filter((_, j) => j !== o.i)); };
       const nt = el('button', null, '✎'); nt.title = 'Note for this block (shows on the Live page)'; nt.setAttribute('aria-label', 'Note');
       nt.onpointerdown = e => e.stopPropagation();
       nt.onclick = e => { e.stopPropagation(); editNote(d, o.i); };
-      tools.append(nt, dup, x); d.append(tools);
+      tools.append(ky, nt, dup, x); d.append(tools);
       d.onpointerdown = e => startDrag(e, { kind: 'block', from: o.i, el: d, onClick: () => send({ type: 'Goto', block: o.i }) });
       rail.append(d);
     });
     tick();
+  }
+  // Modulate from here: this block and every one after it move by the same amount (so a
+  // later modulation keeps its step), with an optional lift into it.
+  function editKey(d, i) {
+    document.querySelectorAll('.keypop').forEach(x => x.remove());
+    const pop = el('div', 'keypop'); pop.setAttribute('role', 'dialog'); pop.setAttribute('aria-label', `Key from ${blocks[i].section}`);
+    const r = d.getBoundingClientRect();
+    pop.style.left = Math.max(8, Math.min(window.innerWidth - 300, r.left)) + 'px'; pop.style.top = (r.bottom + 6) + 'px';
+    let semis = blocks[i].semis || 0, lift = blocks[i].lift || 0;
+    const bpb = V.song.beats_per_bar || 4;
+    const draw = () => {
+      pop.innerHTML = '';
+      pop.append(el('div', 'lbl', `Key from ${blocks[i].section} on`));
+      const row = el('div', 'krow');
+      const dn = el('button', 'ib', '−'), up = el('button', 'ib', '+'); dn.setAttribute('aria-label', 'Down a half step'); up.setAttribute('aria-label', 'Up a half step');
+      dn.onclick = () => { semis = Math.max(-11, semis - 1); draw(); }; up.onclick = () => { semis = Math.min(11, semis + 1); draw(); };
+      row.append(dn, el('b', 'kval', semis ? modLabel(semis) : `${keyName(V.song.key, V.song.transpose || 0)} (song key)`), up);
+      pop.append(row);
+      pop.append(el('div', 'lbl', 'Lift: change early'));
+      pop.append(seg([[0, 'On the downbeat'], [2, '2 beats'], [bpb, '1 bar']], lift, v => { lift = v; draw(); }, 'Lift'));
+      pop.append(el('p', 'hint', i === 0 ? 'The first block: this changes the whole song from the top.' : `The lift plays the end of ${blocks[i - 1].section} in the new key already. A bridge that ends on the V chord becomes the new key's V.`));
+      const acts = el('div', 'krow');
+      const ok = el('button', 'btn go', 'Apply'), no = el('button', 'btn', 'Cancel');
+      no.onclick = () => pop.remove();
+      ok.onclick = () => {
+        const nb = copyBlocks(), delta = semis - (blocks[i].semis || 0);
+        for (let j = i; j < nb.length; j++) nb[j].semis = Math.max(-11, Math.min(11, (nb[j].semis || 0) + delta));
+        nb[i].lift = semis === ((i > 0 ? nb[i - 1].semis : 0) || 0) ? 0 : lift;
+        pop.remove();
+        if (delta) showTask('Rendering the new key…', 0.4);
+        commit(nb).finally(() => { if (delta) hideTask(); });
+      };
+      acts.append(ok, no); pop.append(acts);
+    };
+    draw();
+    pop.onkeydown = e => { if (e.key === 'Escape') { e.stopPropagation(); pop.remove(); } };
+    document.body.append(pop);
+    setTimeout(() => document.addEventListener('pointerdown', function off(e) { if (!pop.contains(e.target)) { pop.remove(); document.removeEventListener('pointerdown', off, true); } }, true), 0);
   }
   // Inline note editor on a rail block: Enter saves, Escape cancels.
   function editNote(d, i) {
@@ -1976,7 +2024,8 @@
   let readyPoll = 0;
   setInterval(async () => {
     try {
-      const s = await invoke('status'); snap = s.snapshot;
+      const s = await invoke('status'); const was = snap && snap.playing ? snap.semis || 0 : 0; snap = s.snapshot;
+      if ((snap && snap.playing ? snap.semis || 0 : 0) !== was) showKey();
       if (s.song_changed) { toast('Next song: ' + ((V.setlist[(V.current || 0) + 1] || {}).name || '')); await refresh(); return; }
       if (s.pad_changed) { await refresh(); return; }
       renderConn(s);

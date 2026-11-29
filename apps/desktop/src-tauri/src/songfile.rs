@@ -36,6 +36,21 @@ pub struct Block {
     /// A note for whoever runs it ("WL repeats 2x", "drums out"), shown on the Live page.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub note: String,
+    /// Modulation: semitones from the song's key (0 = its key). Set with "modulate from
+    /// here", which changes this block and every block after it.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub semis: i32,
+    /// The lift: how many beats before this block the key already changes (the end of the
+    /// block before plays in the new key, so a V chord there becomes the new key's V).
+    #[serde(default, skip_serializing_if = "is_zero_f")]
+    pub lift: f64,
+}
+
+fn is_zero(x: &i32) -> bool {
+    *x == 0
+}
+fn is_zero_f(x: &f64) -> bool {
+    *x == 0.0
 }
 
 /// A bus's level in one song's own mix.
@@ -786,7 +801,9 @@ impl SongFile {
                         (end > start).then(|| Trim { stem, start, end, fade_in: f(t.fade_in).min(end - start), fade_out: f(t.fade_out).min(end - start) })
                     })
                     .collect();
-                Some(ArrItem { section, muted_stems, trims, fade_out: None })
+                let semis = b.semis.clamp(-11, 11);
+                let lift = ((b.lift.max(0.0) * beat).round() as u64).min(len);
+                Some(ArrItem { section, muted_stems, trims, fade_out: None, semis, lift })
             })
             .collect();
         let mut arr = if items.is_empty() { Arrangement::linear(&song) } else { Arrangement { items } };
@@ -975,9 +992,9 @@ mod tests {
             markers: vec![Marker { name: "Verse".into(), bar: 1 }, Marker { name: "Chorus".into(), bar: 3 }],
             stems: vec![StemFile { file: "Drums.wav".into(), name: "Drums".into(), route: Route::Pair(0), gain: 1.0, muted: false }],
             arrangement: vec![
-                Block { section: "Chorus".into(), muted: vec![], trims: vec![], note: String::new() },
-                Block { section: "Verse".into(), muted: vec!["Drums".into()], trims: vec![], note: String::new() },
-                Block { section: "Missing".into(), muted: vec![], trims: vec![], note: String::new() },
+                Block { section: "Chorus".into(), muted: vec![], trims: vec![], note: String::new(), semis: 0, lift: 0.0 },
+                Block { section: "Verse".into(), muted: vec!["Drums".into()], trims: vec![], note: String::new(), semis: 0, lift: 0.0 },
+                Block { section: "Missing".into(), muted: vec![], trims: vec![], note: String::new(), semis: 0, lift: 0.0 },
             ],
             markers_from: None,
                 transpose: 0,
