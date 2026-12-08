@@ -103,6 +103,7 @@ fn demo() -> (Song, Vec<StemAudio>) {
         guide_stem: None,
         calls: vec![],
         beat_frames: vec![],
+            bar_shifts: vec![],
     };
     (song, vec![StemAudio::mono(drums), StemAudio::mono(bass), StemAudio::mono(keys)])
 }

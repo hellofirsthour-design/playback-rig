@@ -22,6 +22,8 @@ pub struct AlsInfo {
     /// linearly between points; two points at the same beat are a jump. Empty when
     /// the tempo isn't automated.
     pub tempo_points: Vec<(f64, f64)>,
+    /// Time signature changes: (arrangement beat, (beats, note value)), in order.
+    pub meter_points: Vec<(f64, (u32, u32))>,
 }
 
 /// Timing of an arrangement audio clip: where it starts and how it is warped.
@@ -99,7 +101,10 @@ impl AlsInfo {
             return None;
         }
         let live = self.bpm.or_else(|| self.tempo_points.first().map(|p| p.1)).unwrap_or(song_bpm);
-        let r = (live / song_bpm).round().clamp(1.0, 4.0);
+        // Grid beats per Live beat: 2 when the song counts eighths (6/8, 12/8), ½ or ¼ when
+        // the set runs at double time.
+        let x = live / song_bpm;
+        let r = [0.25, 0.5, 1.0, 2.0, 3.0, 4.0].into_iter().min_by(|a, b| (x / a).ln().abs().partial_cmp(&(x / b).ln().abs()).unwrap()).unwrap();
         // The arrangement beat that plays at `offset` (bar 1): search, as audio_sec is monotonic.
         let (mut a, mut b) = (-64.0, 100_000.0);
         for _ in 0..80 {
@@ -189,6 +194,20 @@ pub fn parse(xml: &str) -> AlsInfo {
             .max_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
         first.and_then(|(_, v)| decode(v))
     });
+    // Live 8 sets keep the automation inside the parameter itself (no envelope ids).
+    let live8_ts: Vec<(f64, u32)> = section(ts, "<ArrangerAutomation>", "</ArrangerAutomation>")
+        .map(|b| {
+            Regex::new(r#"<EnumEvent(?: Id="\d+")? Time="([-0-9.eE+]+)" Value="(\d+)""#)
+                .unwrap()
+                .captures_iter(b)
+                .filter_map(|m| Some((m[1].parse::<f64>().ok()?, m[2].parse::<u32>().ok()?)))
+                .collect()
+        })
+        .unwrap_or_default();
+    let automated = automated.or_else(|| live8_ts.iter().filter(|(t, _)| *t <= 0.0).last().and_then(|(_, v)| decode(*v)));
+    let mut meter_points: Vec<(f64, (u32, u32))> = live8_ts.iter().filter_map(|(t, v)| Some((t.max(0.0), decode(*v)?))).collect();
+    meter_points.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+    meter_points.dedup_by(|b, a| a.1 == b.1);
     let manual = num(ts, r#"<Manual Value="(\d+)""#).and_then(|v| decode(v as u32));
     let remote = num(xml, r#"<Numerator Value="(\d+)""#).zip(num(xml, r#"<Denominator Value="(\d+)""#)).map(|(n, d)| (n as u32, d as u32));
     let meter = automated.or(manual).or(remote).filter(|(n, d)| (1..=16).contains(n) && [2, 4, 8, 16].contains(d));
@@ -199,7 +218,7 @@ pub fn parse(xml: &str) -> AlsInfo {
     if let Some(start) = xml.find("<Locators>") {
         let rest = &xml[start..];
         let body = &rest[..rest.find("</Locators>").unwrap_or(rest.len())];
-        let loc = Regex::new(r#"(?s)<Locator Id="\d+">(.*?)</Locator>"#).unwrap();
+        let loc = Regex::new(r#"(?s)<Locator(?: Id="\d+")?>(.*?)</Locator>"#).unwrap();
         let time = Regex::new(r#"<Time Value="([-0-9.eE+]+)""#).unwrap();
         let name = Regex::new(r#"<Name Value="([^"]*)""#).unwrap();
         for c in loc.captures_iter(body) {
@@ -211,13 +230,13 @@ pub fn parse(xml: &str) -> AlsInfo {
         }
     }
     locators.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
-    let clip = Regex::new(r#"<AudioClip Id="\d+" Time="([-0-9.eE+]+)""#).unwrap().captures(xml).and_then(|c| {
+    let clip = Regex::new(r#"<AudioClip(?: Id="\d+")? Time="([-0-9.eE+]+)""#).unwrap().captures(xml).and_then(|c| {
         let time: f64 = c[1].parse().ok()?;
         let body = section(&xml[c.get(0)?.start()..], "<AudioClip", "</AudioClip>")?;
         let loop_start = num(body, r#"<LoopStart Value="([-0-9.eE+]+)""#).unwrap_or(0.0);
         let start_rel = num(body, r#"<StartRelative Value="([-0-9.eE+]+)""#).unwrap_or(0.0);
         let warped = Regex::new(r#"<IsWarped Value="(true|false)""#).unwrap().captures(body).map_or(true, |m| &m[1] == "true");
-        let wm = Regex::new(r#"<WarpMarker Id="\d+" SecTime="([-0-9.eE+]+)" BeatTime="([-0-9.eE+]+)""#).unwrap();
+        let wm = Regex::new(r#"<WarpMarker(?: Id="\d+")? SecTime="([-0-9.eE+]+)" BeatTime="([-0-9.eE+]+)""#).unwrap();
         let mut warp: Vec<(f64, f64)> = wm.captures_iter(body).filter_map(|m| Some((m[2].parse().ok()?, m[1].parse().ok()?))).collect();
         warp.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
         Some(ClipTiming { time, start: loop_start + start_rel, warped, warp })
@@ -244,8 +263,22 @@ pub fn parse(xml: &str) -> AlsInfo {
             }
         }
     }
+    // Live 8: the master tempo's own automation (no envelope ids).
+    if tempo_points.is_empty() {
+        if let Some(b) = section(master, "<Tempo>", "</Tempo>").and_then(|t| section(t, "<ArrangerAutomation>", "</ArrangerAutomation>")) {
+            for m in Regex::new(r#"<FloatEvent(?: Id="\d+")? Time="([-0-9.eE+]+)" Value="([-0-9.eE+]+)""#).unwrap().captures_iter(b) {
+                if let (Ok(t), Ok(v)) = (m[1].parse::<f64>(), m[2].parse::<f64>()) {
+                    if (20.0..=400.0).contains(&v) {
+                        tempo_points.push((t.max(0.0), v));
+                    }
+                }
+            }
+        }
+    }
     tempo_points.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
-    AlsInfo { bpm, beats_per_bar, meter, locators, clip, tempo_points }
+    // Live 8 keeps no plain master tempo when it's automated: the tempo at the start.
+    let bpm = bpm.or_else(|| tempo_points.first().map(|p| p.1));
+    AlsInfo { bpm, beats_per_bar, meter, locators, clip, tempo_points, meter_points }
 }
 
 pub fn read(path: &Path) -> Result<AlsInfo, String> {
@@ -275,6 +308,50 @@ pub fn find(folder: &Path) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Prints what a real set gives: RIG_ALS=<path to .als>.
+    #[test]
+    #[ignore]
+    fn print_a_set() {
+        let a = read(Path::new(&std::env::var("RIG_ALS").unwrap())).unwrap();
+        eprintln!("bpm {:?} meter {:?}\nmeters {:?}\ntempo {:?}\nlocators {:?}\nclip {:?}", a.bpm, a.meter, a.meter_points, a.tempo_points, a.locators, a.clip);
+    }
+
+    #[test]
+    fn a_live_8_set_gives_its_tempo_changes_meter_and_locators() {
+        // Ableton Live 8 writes automation inside the parameter, with no ids (MultiTracks'
+        // older downloads, e.g. O Come All Ye Faithful: 12/8 with 6/8 and 9/8 bars).
+        let xml = r#"<Ableton Creator="Ableton Live 8.4.2"><LiveSet>
+          <Tracks><AudioTrack><DeviceChain><MainSequencer><Sample><ArrangerAutomation><Events>
+            <AudioClip Time="0"><LoopStart Value="0" /><IsWarped Value="false" /><WarpMarkers><WarpMarker SecTime="0" BeatTime="0" /></WarpMarkers></AudioClip>
+          </Events></ArrangerAutomation></Sample></MainSequencer></DeviceChain></AudioTrack></Tracks>
+          <MasterTrack><DeviceChain><Mixer>
+            <Tempo><LomId Value="0" /><ArrangerAutomation><Events>
+              <FloatEvent Time="-63072000" Value="159" /><FloatEvent Time="108" Value="159" /><FloatEvent Time="108" Value="153" />
+              <FloatEvent Time="456" Value="105.5" /><FloatEvent Time="456" Value="159" />
+            </Events></ArrangerAutomation><Manual Value="159" /></Tempo>
+            <TimeSignature><LomId Value="0" /><ArrangerAutomation><Events>
+              <EnumEvent Time="-63072000" Value="308" /><EnumEvent Time="144" Value="302" /><EnumEvent Time="147" Value="305" /><EnumEvent Time="151.5" Value="308" />
+            </Events></ArrangerAutomation><Manual Value="308" /></TimeSignature>
+          </Mixer></DeviceChain></MasterTrack>
+          <Locators><Locators>
+            <Locator><Time Value="0" /><Name Value="Count Off" /></Locator>
+            <Locator><Time Value="12" /><Name Value="Intro" /></Locator>
+            <Locator><Time Value="151.5" /><Name Value="Turnaround" /></Locator>
+          </Locators></Locators>
+        </LiveSet></Ableton>"#;
+        let a = parse(xml);
+        assert_eq!(a.meter, Some((12, 8)));
+        assert_eq!(a.meter_points, vec![(0.0, (12, 8)), (144.0, (6, 8)), (147.0, (9, 8)), (151.5, (12, 8))]);
+        assert_eq!(a.locators.len(), 3);
+        assert_eq!(a.locators[2], (151.5, "Turnaround".to_string()));
+        assert!(a.tempo_varies());
+        assert_eq!(a.tempo_points.len(), 5);
+        assert_eq!(a.clip.as_ref().map(|c| c.warped), Some(false));
+        // Counting eighths (grid tempo 318 = two per Live beat at 159).
+        let g = a.beat_grid(318.0, 0.0, 10.0).unwrap();
+        assert!((g[1] - g[0] - 60.0 / 318.0).abs() < 1e-6, "{}", g[1] - g[0]);
+    }
 
     #[test]
     fn reads_six_eight_from_the_master_or_its_automation() {

@@ -274,7 +274,7 @@ pub fn place_markers(heard: &[Heard], tempo: Tempo, bpb: u32) -> Vec<Marker> {
         if out.last().map_or(false, |m| m.bar >= b) {
             continue; // two cues for the same bar: keep the first
         }
-        out.push(Marker { name: name.clone(), bar: b });
+        out.push(Marker { name: name.clone(), bar: b, at: None });
     }
     unique_names(&mut out);
     out
@@ -954,7 +954,7 @@ mod tests {
             bpm: 77.5,
             beats_per_bar: 4,
             offset_ms: off * 1000.0,
-            markers: vec![crate::songfile::Marker { name: "Intro".into(), bar: 3 }, crate::songfile::Marker { name: "Verse".into(), bar: 7 }],
+            markers: vec![crate::songfile::Marker { name: "Intro".into(), bar: 3, at: None }, crate::songfile::Marker { name: "Verse".into(), bar: 7, at: None }],
             ..Default::default()
         };
         // Eighth-note click from the very start of the file (a MultiTracks stem).
@@ -1025,7 +1025,7 @@ mod tests {
         say(at(24, 0.0), 0.6); // "Turnaround"
         let starts = call_starts(&x, sr, bpm, 4, 0.0);
         assert_eq!(starts, vec![3, 7, 15, 17, 25]);
-        let mk = |n: &str, b: u32| Marker { name: n.into(), bar: b };
+        let mk = |n: &str, b: u32| Marker { name: n.into(), bar: b, at: None };
         let mut m = vec![mk("Intro 2", 3), mk("Verse 1", 7), mk("Tag 1", 14), mk("Chorus 1", 16), mk("Turnaround", 25)];
         assert!(align_markers_to_calls(&mut m, &starts));
         let got: Vec<u32> = m.iter().map(|m| m.bar).collect();

@@ -114,9 +114,18 @@ pub struct Song {
     /// (index 0). Empty = one steady tempo (`bpm`, from `offset`).
     #[serde(default)]
     pub beat_frames: Vec<f64>,
+    /// For each section (same order as `sections`): where its bars start, in beats past
+    /// the song's regular bar grid. Non-zero after bars of another meter (a 6/8 bar in a
+    /// 12/8 song moves every later bar line); empty or 0 = on the regular grid.
+    #[serde(default)]
+    pub bar_shifts: Vec<f64>,
 }
 
 impl Song {
+    /// The bar-grid shift (beats) inside a section.
+    pub fn bar_shift(&self, section: usize) -> f64 {
+        self.bar_shifts.get(section).copied().filter(|x| x.is_finite()).unwrap_or(0.0)
+    }
     pub fn frames_per_beat(&self) -> f64 {
         self.sample_rate as f64 * 60.0 / self.bpm
     }

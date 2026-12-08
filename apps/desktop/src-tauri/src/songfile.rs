@@ -14,6 +14,10 @@ pub struct Marker {
     pub name: String,
     /// 1-based bar number where the section starts.
     pub bar: u32,
+    /// Where it starts exactly, in grid beats from bar 1, when that isn't on the regular
+    /// bar grid (after bars of another meter, from the Ableton set). Wins over `bar`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<f64>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -495,7 +499,7 @@ impl SongFile {
                 click: !files.iter().any(|f| is_click(&stem_name(f))),
                 click_div: 1,
                 click_mix: Default::default(),
-                markers: vec![Marker { name: "Top".into(), bar: 1 }],
+                markers: vec![Marker { name: "Top".into(), bar: 1, at: None }],
                 stems: vec![],
                 arrangement: vec![],
                 markers_from: None,
@@ -532,6 +536,15 @@ impl SongFile {
                     sf.grid_version = 0;
                     sf.beat_times.clear();
                 }
+            }
+        }
+        // Songs set up from the guide because their Ableton set couldn't be read (Live 8
+        // sets, before 0.21) are set up again from the set.
+        if sf.markers_from.as_deref() == Some("guide") {
+            if crate::als::find(folder).and_then(|p| crate::als::read(&p).ok()).is_some_and(|i| !i.locators.is_empty()) {
+                sf.markers_from = None;
+                sf.grid_version = 0;
+                sf.beat_times.clear();
             }
         }
         // A MultiTracks download includes an Ableton set with the exact section markers.
@@ -600,7 +613,10 @@ impl SongFile {
         };
         let mut offset = start;
         let mut best = off_err(start);
-        for k in 1..bpb as i64 {
+        // A set whose meter changes starts on its bar 1: later locators are off the regular
+        // grid on purpose, so they can't be used to guess the phase.
+        let changes = info.meter_points.len() > 1;
+        for k in if changes { 1..1 } else { 1..bpb as i64 } {
             let o = start + k as f64 * beat;
             let e = off_err(o);
             if e < best - 1e-6 {
@@ -615,12 +631,15 @@ impl SongFile {
             if crate::guide::is_band_cue(name) {
                 continue;
             }
-            let b = ((t - offset) / bar).round().max(0.0) as u32 + 1;
-            if markers.last().map_or(false, |m| m.bar >= b) {
+            let exact = ((t - offset) / beat).max(0.0);
+            let b = (exact / bpb).round().max(0.0) as u32 + 1;
+            let at = (changes && (exact - (b - 1) as f64 * bpb).abs() > 0.25).then(|| exact.round());
+            let pos = at.unwrap_or((b - 1) as f64 * bpb);
+            if markers.last().map_or(false, |m| m.at.unwrap_or((m.bar - 1) as f64 * bpb) >= pos - 0.5) {
                 continue;
             }
             let name = if name.is_empty() { format!("Section {}", i + 1) } else { (*name).clone() };
-            markers.push(Marker { name, bar: b });
+            markers.push(Marker { name, bar: b, at });
         }
         crate::guide::unique_names(&mut markers);
         self.markers = markers;
@@ -691,17 +710,23 @@ impl SongFile {
     pub fn place_locators(&mut self, info: &crate::als::AlsInfo) {
         let bpb = self.beats_per_bar.max(1) as f64;
         let mut markers: Vec<Marker> = vec![];
+        // Sets whose meter changes put later sections off the regular bar grid: those keep
+        // their exact beat.
+        let changes = info.meter_points.len() > 1;
         for (i, (beat, name)) in info.locators.iter().enumerate() {
             if crate::guide::is_band_cue(name) {
                 continue;
             }
             let t = info.audio_sec(*beat);
-            let b = (self.beat_at(t) / bpb).round().max(0.0) as u32 + 1;
-            if markers.last().map_or(false, |m| m.bar >= b) {
+            let exact = self.beat_at(t).max(0.0);
+            let b = (exact / bpb).round().max(0.0) as u32 + 1;
+            let at = (changes && (exact - (b - 1) as f64 * bpb).abs() > 0.25).then(|| exact.round());
+            let pos = at.unwrap_or((b - 1) as f64 * bpb);
+            if markers.last().map_or(false, |m| m.at.unwrap_or((m.bar - 1) as f64 * bpb) >= pos - 0.5) {
                 continue;
             }
             let name = if name.is_empty() { format!("Section {}", i + 1) } else { name.clone() };
-            markers.push(Marker { name, bar: b });
+            markers.push(Marker { name, bar: b, at });
         }
         if markers.is_empty() {
             return;
@@ -789,11 +814,19 @@ impl SongFile {
         };
         let beat = sample_rate as f64 * 60.0 / bpm;
         let bar = beat * bpb as f64;
-        let mut marks: Vec<(String, u64)> = self
+        let mut marks: Vec<(String, u64, f64)> = self
             .markers
             .iter()
-            .map(|m| (m.name.clone(), to_frames(self.bar_time(m.bar)).max(0.0).round() as u64))
-            .filter(|(_, s)| *s < length)
+            .map(|m| {
+                let t = match m.at {
+                    Some(b) => self.beat_time(b),
+                    None => self.bar_time(m.bar),
+                };
+                // (the bar-grid shift: how far into a regular bar this section starts)
+                let shift = m.at.map_or(0.0, |b| b.rem_euclid(bpb as f64));
+                (m.name.clone(), to_frames(t).max(0.0).round() as u64, shift)
+            })
+            .filter(|(_, s, _)| *s < length)
             .collect();
         marks.sort_by_key(|m| m.1);
         marks.dedup_by_key(|m| m.1);
@@ -801,7 +834,7 @@ impl SongFile {
         let lead = if marks.first().map_or(true, |m| m.1 > 0) {
             let first = marks.first().map_or(length, |m| m.1);
             let name = if first as f64 >= bar * 0.9 { "Count-in" } else { "Top" };
-            marks.insert(0, (name.into(), 0));
+            marks.insert(0, (name.into(), 0, 0.0));
             Some(name)
         } else {
             None
@@ -809,8 +842,9 @@ impl SongFile {
         let sections: Vec<Section> = marks
             .iter()
             .enumerate()
-            .map(|(i, (name, start))| Section { name: name.clone(), start: *start, end: marks.get(i + 1).map_or(length, |m| m.1) })
+            .map(|(i, (name, start, _))| Section { name: name.clone(), start: *start, end: marks.get(i + 1).map_or(length, |m| m.1) })
             .collect();
+        let bar_shifts: Vec<f64> = if marks.iter().any(|m| m.2 != 0.0) { marks.iter().map(|m| m.2).collect() } else { vec![] };
         let song = Song {
             name: self.name.clone(),
             sample_rate,
@@ -827,6 +861,7 @@ impl SongFile {
             guide_stem: None,
             calls: vec![],
             beat_frames,
+            bar_shifts,
         };
         let items: Vec<ArrItem> = self
             .arrangement
@@ -904,6 +939,31 @@ mod tests {
     }
 
     #[test]
+    fn sections_after_bars_of_another_meter_keep_their_exact_place() {
+        // 12/8 at Live 120 (quarters) = 240 eighths a minute: a 12/8 bar is 3 s. A 6/8 bar at
+        // beat 24 (quarters) puts the next section, at beat 27, 3 eighths off the regular grid.
+        let info = crate::als::AlsInfo {
+            bpm: Some(120.0),
+            beats_per_bar: Some(12),
+            meter: Some((12, 8)),
+            locators: vec![(0.0, "Intro".into()), (12.0, "Verse".into()), (27.0, "Chorus".into())],
+            clip: None,
+            tempo_points: vec![],
+            meter_points: vec![(0.0, (12, 8)), (24.0, (6, 8)), (27.0, (12, 8))],
+        };
+        let mut sf = SongFile { name: "S".into(), bpm: 120.0, beats_per_bar: 4, meter_den: 4, ..Default::default() };
+        assert!(sf.apply_ableton(&info, Some(120.0)));
+        assert_eq!((sf.beats_per_bar, sf.meter_den, sf.bpm), (12, 8, 240.0));
+        let at: Vec<Option<f64>> = sf.markers.iter().map(|m| m.at).collect();
+        assert_eq!(at, vec![None, None, Some(54.0)], "{:?}", sf.markers);
+        let (song, _) = sf.build(48_000, 48_000 * 30).unwrap();
+        let chorus = song.sections.iter().position(|s| s.name == "Chorus").unwrap();
+        assert_eq!(song.sections[chorus].start, 48_000 * 27 / 2, "beat 27 at 120 = 13.5 s");
+        assert_eq!(song.bar_shift(chorus), 6.0, "54 eighths = 4 bars + 6");
+        assert_eq!(song.bar_shift(0), 0.0);
+    }
+
+    #[test]
     fn a_six_eight_set_counts_eighths_and_shows_the_dotted_quarter() {
         // Live at 90 (quarters) in 6/8 = 180 eighths a minute = 60 dotted quarters: bars of 2 s.
         // Locators at beats 6 and 30 (quarters) = 4 s and 20 s = bars 3 and 11.
@@ -914,6 +974,7 @@ mod tests {
             locators: vec![(6.0, "Verse".into()), (30.0, "Chorus".into())],
             clip: None,
             tempo_points: vec![],
+            meter_points: vec![],
         };
         for folder in [Some(60.0), Some(90.0), Some(180.0), None] {
             let mut sf = SongFile { name: "S".into(), bpm: 120.0, beats_per_bar: 4, meter_den: 4, ..Default::default() };
@@ -945,7 +1006,7 @@ mod tests {
     #[test]
     fn set_meter_keeps_sections_where_they_are_in_the_audio() {
         // set up wrongly as 4/4 at 60 (4 s bars): sections at bars 2 and 4 = 4 s and 12 s
-        let mut sf = SongFile { name: "S".into(), bpm: 60.0, beats_per_bar: 4, meter_den: 4, markers: vec![Marker { name: "A".into(), bar: 2 }, Marker { name: "B".into(), bar: 4 }], ..Default::default() };
+        let mut sf = SongFile { name: "S".into(), bpm: 60.0, beats_per_bar: 4, meter_den: 4, markers: vec![Marker { name: "A".into(), bar: 2, at: None }, Marker { name: "B".into(), bar: 4, at: None }], ..Default::default() };
         sf.set_meter(6, 8, 180.0); // 2 s bars
         let m: Vec<u32> = sf.markers.iter().map(|m| m.bar).collect();
         assert_eq!(m, [3, 7]);
@@ -999,6 +1060,7 @@ mod tests {
             locators: vec![(16.0, "Intro".into()), (48.0, "Verse".into()), (80.0, "Build".into()), (112.0, "Chorus".into())],
             clip: Some(crate::als::ClipTiming { time: 0.0, start: 0.0, warped: true, warp: vec![(0.0, 0.1), (155.0, 60.1)] }),
             tempo_points: vec![],
+            meter_points: vec![],
         };
         let mut sf = SongFile { name: "S".into(), bpm: 120.0, beats_per_bar: 4, ..Default::default() };
         sf.apply_ableton(&info, Some(77.5));
@@ -1017,7 +1079,7 @@ mod tests {
 
     #[test]
     fn tempo_change_scales_section_positions() {
-        let mut sf = SongFile { name: "S".into(), bpm: 60.0, beats_per_bar: 4, offset_ms: 1000.0, markers: vec![Marker { name: "A".into(), bar: 1 }, Marker { name: "B".into(), bar: 3 }], ..Default::default() };
+        let mut sf = SongFile { name: "S".into(), bpm: 60.0, beats_per_bar: 4, offset_ms: 1000.0, markers: vec![Marker { name: "A".into(), bar: 1, at: None }, Marker { name: "B".into(), bar: 3, at: None }], ..Default::default() };
         sf.target_bpm = Some(120.0); // twice as fast: half the length
         let (song, _) = sf.build(1000, 9000).unwrap();
         assert_eq!(song.bpm, 120.0);
@@ -1052,7 +1114,7 @@ mod tests {
             click: true,
             click_div: 1,
                 click_mix: Default::default(),
-            markers: vec![Marker { name: "Verse".into(), bar: 1 }, Marker { name: "Chorus".into(), bar: 3 }],
+            markers: vec![Marker { name: "Verse".into(), bar: 1, at: None }, Marker { name: "Chorus".into(), bar: 3, at: None }],
             stems: vec![StemFile { file: "Drums.wav".into(), name: "Drums".into(), route: Route::Pair(0), gain: 1.0, muted: false }],
             arrangement: vec![
                 Block { section: "Chorus".into(), muted: vec![], trims: vec![], note: String::new(), semis: 0, lift: 0.0 },

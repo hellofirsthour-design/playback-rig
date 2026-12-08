@@ -1286,7 +1286,15 @@ fn load(folder: &Path, sample_rate: u32, channels: usize) -> Result<Loaded, Stri
     if file.grid_version < songfile::GRID_VERSION && matches!(file.markers_from.as_deref(), Some("ableton") | Some("guide")) {
         let ableton = (file.markers_from.as_deref() == Some("ableton")).then(|| als::find(folder).and_then(|p| als::read(&p).ok())).flatten();
         let had_map = !file.beat_times.is_empty();
-        if let Some(i) = file.stems.iter().position(|s| songfile::is_click(&s.name)) {
+        // The Ableton set's tempo automation is how the song was made: when it has one, it
+        // wins over listening to the click (which can't follow a ritardando or odd bars).
+        let tempo_map = ableton.as_ref().filter(|a| a.tempo_varies());
+        if let (Some(info), true) = (tempo_map, file.beat_times.is_empty()) {
+            let len = length as f64 / sample_rate as f64 / file.stretch();
+            if let Some(g) = info.beat_grid(file.bpm, file.offset_ms / 1000.0, len) {
+                file.set_beat_grid(g);
+            }
+        } else if let Some(i) = file.stems.iter().position(|s| songfile::is_click(&s.name)) {
             let click = guide::to_mono(&stems[i]);
             // A song still on the 4/4 default whose click accents say 6/8 or 3/4 (and the
             // Ableton set, if any, didn't say otherwise) moves to that meter.
@@ -1331,7 +1339,9 @@ fn load(folder: &Path, sample_rate: u32, channels: usize) -> Result<Loaded, Stri
         }
         // Sections start a bar after the guide's call: move each marker onto the
         // section start the guide gives beside it, and drop numbering that isn't needed.
-        if let Some(g) = file.stems.iter().position(|s| songfile::is_guide(&s.name)) {
+        // (A song whose meter changes keeps the Ableton set's sections exactly.)
+        let exact = file.markers.iter().any(|m| m.at.is_some());
+        if let (Some(g), false) = (file.stems.iter().position(|s| songfile::is_guide(&s.name)), exact) {
             let starts = guide::call_starts_on(&guide::to_mono(&stems[g]), sample_rate, &guide::Grid::of(&file));
             guide::align_markers_to_calls(&mut file.markers, &starts);
         }
@@ -4122,6 +4132,23 @@ mod tests {
         }
     }
 
+    /// Sets up a real song and prints its sections against its Ableton set: RIG_SONG=<folder>.
+    #[test]
+    #[ignore]
+    fn print_song_setup() {
+        let folder = std::path::PathBuf::from(std::env::var("RIG_SONG").unwrap());
+        let sr = 48_000;
+        let l = load(&folder, sr, 2).unwrap();
+        let info = als::find(&folder).and_then(|p| als::read(&p).ok());
+        eprintln!("meter {}/{} bpm {} (felt {}), grid beats {}, from {:?}", l.file.beats_per_bar, l.file.meter_den, l.file.bpm, l.file.bpm / l.file.felt_per_beat(), l.file.beat_times.len(), l.file.markers_from);
+        let locs: Vec<(String, f64)> = info.map(|i| i.locators.iter().map(|(b, n)| (n.clone(), i.audio_sec(*b))).collect()).unwrap_or_default();
+        for (k, sec) in l.song.sections.iter().enumerate() {
+            let t = sec.start as f64 / sr as f64;
+            let near = locs.iter().min_by(|a, b| (a.1 - t).abs().partial_cmp(&(b.1 - t).abs()).unwrap());
+            eprintln!("{:>2} {:<14} {:>8.3}s shift {:>4}  ableton {:?}", k, sec.name, t, l.song.bar_shift(k), near.map(|(n, s)| (n.clone(), (s * 1000.0).round() / 1000.0)));
+        }
+    }
+
     #[test]
     fn a_crash_mid_song_comes_back_but_a_normal_quit_does_not() {
         let mid = Session { song: Some("/set/Worthy".into()), item: 4, playing: true, clean: false };
@@ -4134,7 +4161,7 @@ mod tests {
     #[test]
     fn a_modulation_renders_only_the_part_it_needs() {
         use rig_engine::{ArrItem, Section};
-        let mut song = Song { name: "T".into(), sample_rate: 1000, bpm: 60.0, beats_per_bar: 4, offset: 0, length: 40000, sections: vec![], stems: vec![], guide_stem: None, calls: vec![], beat_frames: vec![] };
+        let mut song = Song { name: "T".into(), sample_rate: 1000, bpm: 60.0, beats_per_bar: 4, offset: 0, length: 40000, sections: vec![], stems: vec![], guide_stem: None, calls: vec![], beat_frames: vec![], bar_shifts: vec![] };
         for (i, n) in ["Verse", "Bridge", "Chorus", "Tag"].iter().enumerate() {
             song.sections.push(Section { name: n.to_string(), start: i as u64 * 10000, end: (i as u64 + 1) * 10000 });
         }
@@ -4685,7 +4712,7 @@ mod tests {
         // with a song loaded
         let folder = std::env::temp_dir().join(format!("rig-state-song-{}", std::process::id()));
         std::fs::create_dir_all(&folder).unwrap();
-        let mut f = SongFile { name: "S".into(), bpm: 120.0, beats_per_bar: 4, key: "A".into(), markers: vec![songfile::Marker { name: "Top".into(), bar: 1 }], ..Default::default() };
+        let mut f = SongFile { name: "S".into(), bpm: 120.0, beats_per_bar: 4, key: "A".into(), markers: vec![songfile::Marker { name: "Top".into(), bar: 1, at: None }], ..Default::default() };
         f.stems = vec![];
         let (song, arr) = f.build(48_000, 48_000 * 10).unwrap();
         *st.song.lock().unwrap_or_else(|e| e.into_inner()) = Some(Loaded { folder, file: f, song, arr, stems: vec![], sample_rate: 48_000, length: 48_000 * 10, peaks: vec![], layers: vec![] });

@@ -522,6 +522,7 @@ mod tests {
             guide_stem: None,
             calls: vec![],
             beat_frames: vec![],
+            bar_shifts: vec![],
         };
         let arr = Arrangement::linear(&s);
         let audio = vec![StemAudio::mono(vec![v; len as usize]), StemAudio::mono(vec![v * 1000.0; len as usize])];

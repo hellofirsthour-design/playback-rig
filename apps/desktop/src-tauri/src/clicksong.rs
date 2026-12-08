@@ -142,10 +142,10 @@ pub fn create(root: &Path, spec: &Spec, voice: &dyn Fn(&str) -> Option<Vec<f32>>
         write_wav(&folder.join("Guide.wav"), &guide)?;
         stems.push(StemFile { file: "Guide.wav".into(), name: "Guide".into(), route: rig_engine::Route::Pair(2), gain: 1.0, muted: false });
     }
-    let mut markers = vec![Marker { name: "Count".into(), bar: 1 }];
+    let mut markers = vec![Marker { name: "Count".into(), bar: 1, at: None }];
     let mut bar = 2;
     for (name, bars) in &sections {
-        markers.push(Marker { name: name.clone(), bar });
+        markers.push(Marker { name: name.clone(), bar, at: None });
         bar += bars;
     }
     crate::guide::unique_names(&mut markers);

@@ -608,7 +608,12 @@ impl Engine {
         }
         let s = (self.section(self.item).start + self.fpos) as f64;
         let bpb = self.song.beats_per_bar.max(1) as f64;
-        Some((self.song.beat_pos(s).rem_euclid(bpb), self.song.bpm_at(s)))
+        Some(((self.song.beat_pos(s) - self.shift()).rem_euclid(bpb), self.song.bpm_at(s)))
+    }
+
+    /// How far the bar lines are moved in the block playing (after bars of another meter).
+    fn shift(&self) -> f64 {
+        self.arr.items.get(self.item).map_or(0.0, |it| self.song.bar_shift(it.section))
     }
 
     pub fn frames_to_bar(&self) -> Option<u64> {
@@ -625,7 +630,8 @@ impl Engine {
             Quantize::Bar => {
                 let s = (sec.start + self.fpos) as f64;
                 let bpb = self.song.beats_per_bar as f64;
-                let mut nb = (self.song.beat_pos(s) / bpb).ceil() * bpb;
+                let sh = self.shift();
+                let mut nb = ((self.song.beat_pos(s) - sh) / bpb).ceil() * bpb + sh;
                 let mut b = self.song.beat_frame(nb);
                 if b - s < self.fade as f64 {
                     nb += bpb;
@@ -1040,7 +1046,7 @@ impl Engine {
                 1.0
             } else {
                 let early = (0.01 * self.sr) as f64;
-                let k = (self.song.beat_pos(src as f64 + early) * 4.0).floor() as i64;
+                let k = ((self.song.beat_pos(src as f64 + early) - self.shift()) * 4.0).floor() as i64;
                 self.click_mix.gain(k, bpb)
             };
             for i in 0..self.stems.len() {
@@ -1096,9 +1102,11 @@ impl Engine {
             let pos = self.song.beat_pos(src as f64) * div as f64;
             let sub = pos.floor() as i64;
             if self.click_on && pos >= 0.0 && self.last_beat != Some(sub) && src as f64 - self.song.beat_frame(sub as f64 / div as f64) < 1.0 {
-                let level = if sub.rem_euclid(bpb * div) == 0 { 2 } else if sub.rem_euclid(div) == 0 { 1 } else { 0 };
+                // (bar lines moved by whole beats in a section after bars of another meter)
+                let sh = (self.shift() * div as f64).round() as i64;
+                let level = if (sub - sh).rem_euclid(bpb * div) == 0 { 2 } else if sub.rem_euclid(div) == 0 { 1 } else { 0 };
                 // Where it falls on the 16th grid (triplets count as 8ths), for the click mix.
-                let k16 = sub.div_euclid(div) * 4 + match (div, sub.rem_euclid(div)) {
+                let k16 = (sub - sh).div_euclid(div) * 4 + match (div, sub.rem_euclid(div)) {
                     (_, 0) => 0,
                     (2, _) | (3, _) => 2,
                     (_, r) => r,
@@ -1152,8 +1160,8 @@ impl Engine {
             section: self.arr.items[it].section,
             frame_in_section: self.fpos,
             section_frames: self.block_len(it),
-            bar: beat.div_euclid(bpb) + 1,
-            beat: beat.rem_euclid(bpb) as u32 + 1,
+            bar: (beat - self.song.bar_shift(self.arr.items[it].section).round() as i64).div_euclid(bpb) + 1,
+            beat: (beat - self.song.bar_shift(self.arr.items[it].section).round() as i64).rem_euclid(bpb) as u32 + 1,
             pending: self.pending.as_ref().map(|p| p.target),
             frames_to_jump: self.pending.as_ref().map(|p| p.at.saturating_sub(self.abs)),
             vamp: self.vamp,
@@ -1192,6 +1200,7 @@ mod tests {
             guide_stem: None,
             calls: vec![],
             beat_frames: vec![],
+            bar_shifts: vec![],
         };
         let arrangement = match arr {
             Some(names) => Arrangement::from_names(&song, names).unwrap(),
@@ -1630,6 +1639,7 @@ mod tests {
             guide_stem: None,
             calls: vec![],
             beat_frames: vec![],
+            bar_shifts: vec![],
         };
         let arr = Arrangement::linear(&song);
         let ramp = StemAudio::mono((0..24000).map(|i| i as f32).collect());
@@ -1693,6 +1703,7 @@ mod tests {
             guide_stem: None,
             calls: vec![],
             beat_frames: vec![],
+            bar_shifts: vec![],
         };
         let a = Arrangement::from_names(&song, arr).unwrap();
         let tone = StemAudio::mono((0..24000).map(|i| [0.0, 1.0, 0.0, -1.0][i % 4]).collect());
@@ -1895,6 +1906,36 @@ mod tests {
         e.swap_arrangement(&mut short, 0);
         assert!(e.frames_left().is_some_and(|f| f > 0 && f <= 16000));
         let _ = run(&mut e, 20000);
+    }
+
+    #[test]
+    fn after_bars_of_another_meter_the_bar_lines_follow_the_section() {
+        // 60 BPM at SR 1000, 4/4. Section C starts 2 beats off the regular grid (after a
+        // 2/4 bar): its bar lines are at 16000 + 4000k, not on the song's grid (16000 is
+        // grid beat 16, but say the bars there start at beat 18 = frame 18000).
+        let e0 = rig(None);
+        let mut song = e0.song().clone();
+        song.sections[2].start = 18000;
+        song.sections[1].end = 18000;
+        song.bar_shifts = vec![0.0, 0.0, 2.0];
+        let arr = Arrangement::linear(&song);
+        let audio = StemAudio::mono((0..24000).map(|i| i as f32).collect());
+        let mut e = Engine::new(song, arr, vec![audio], CH).unwrap();
+        e.handle(Command::SetCountIn(false));
+        e.handle(Command::SetClick(true));
+        e.handle(Command::SetClickRoute(Route::Mono(1)));
+        e.handle(Command::Locate(2));
+        e.handle(Command::Play);
+        let _ = run(&mut e, 500);
+        let s = e.snapshot();
+        assert_eq!((s.bar, s.beat), (5, 1), "C begins its own bar 5");
+        assert_eq!(e.frames_to_bar(), Some(3500), "the next bar line is 22000, not 20000");
+        let (beat, _) = e.bar_phase().unwrap();
+        assert!((beat - 0.5).abs() < 0.01, "{beat}");
+        // The accent (the higher 1760 Hz click) is at 22000; 20000 is an ordinary beat.
+        let out = run(&mut e, 3600);
+        let zc = |from: usize| out[1][from..from + 40].windows(2).filter(|w| w[0] < 0.0 && w[1] >= 0.0).count();
+        assert!(zc(3500 - 1) > zc(1500 - 1), "accent on the section's bar line");
     }
 
     #[test]
