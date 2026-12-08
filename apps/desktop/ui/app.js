@@ -311,6 +311,7 @@
     { const k = V.song ? `${V.current}:${V.song.name}` : null; if (keyFor !== k) { keyFor = k; keyTarget = null; } }
     showKey();
     liveFollowed = -1;
+    $('#lvSetName').textContent = V && V.set ? V.set[1] : 'Set';
     const set = $('#lvSet'); set.innerHTML = '';
     (V ? V.setlist : []).forEach((s, i) => {
       const arrow = s.transition === 'Segue' ? '  →' : s.transition === 'Crossfade' ? '  ⤳' : '';
@@ -1586,7 +1587,61 @@
   }
   T.event.listen('analysis', e => { if (analyzing) showTask(e.payload.stage + '…', e.payload.progress); });
 
+  // Saved sets: pick one, start a new one, save a copy, rename, delete. Each set keeps its
+  // own songs and its own copy of every song's settings.
+  let setsCache = [], setMode = null;
+  async function loadSets() { try { setsCache = await invoke('sets_list'); } catch (e) { setsCache = []; } renderSetBar(); }
+  function renderSetBar() {
+    const box = $('#setBar'); if (!box || !V) return; box.innerHTML = '';
+    const cur = V.set ? V.set[0] : null;
+    const row = el('div', 'setrow');
+    const sel = el('select'); sel.setAttribute('aria-label', 'Saved set');
+    const list = setsCache.length ? setsCache : (V.set ? [{ id: V.set[0], name: V.set[1], songs: V.setlist.length }] : []);
+    list.forEach(x => { const o = new Option(`${x.name}  ·  ${x.songs} song${x.songs === 1 ? '' : 's'}`, x.id); sel.append(o); });
+    if (cur) sel.value = cur;
+    sel.onchange = () => {
+      if (sel.value === cur) return;
+      if (playing()) { toast('Stop playback to open another set.'); sel.value = cur; return; }
+      invoke('set_open', { id: sel.value }).then(async v => { await refresh(v); await loadSets(); toast(`Opened ${V.set ? V.set[1] : 'the set'}.`); if (V.current != null && V.setlist[V.current] && V.setlist[V.current].found) selectSong(V.current); }).catch(err);
+    };
+    row.append(sel);
+    const btn = (t, tip, mode) => { const b = el('button', 'btn small', t); b.title = tip; b.onclick = () => { setMode = setMode === mode ? null : mode; renderSetBar(); }; return b; };
+    const acts = el('div', 'setacts');
+    acts.append(btn('New', 'Start an empty set', 'new'), btn('Save as', 'Save a copy of this set (songs and all their settings) under a new name', 'copy'), btn('Rename', 'Rename this set', 'rename'));
+    const del = el('button', 'btn small danger', 'Delete'); del.title = 'Delete a set that isn\'t open';
+    del.onclick = () => { setMode = setMode === 'delete' ? null : 'delete'; renderSetBar(); };
+    acts.append(del);
+    box.append(row, acts);
+    if (setMode === 'new' || setMode === 'copy' || setMode === 'rename') {
+      const f = el('div', 'setform');
+      const inp = el('input'); inp.type = 'text'; inp.placeholder = setMode === 'rename' ? 'Set name' : 'e.g. Christmas Eve'; inp.value = setMode === 'rename' && V.set ? V.set[1] : (setMode === 'copy' && V.set ? V.set[1] + ' copy' : '');
+      inp.setAttribute('aria-label', 'Set name');
+      const ok = el('button', 'btn go small', setMode === 'rename' ? 'Rename' : setMode === 'copy' ? 'Save copy' : 'Create');
+      const go = () => {
+        const name = inp.value.trim(); if (!name) { toast('Give the set a name.'); return; }
+        const call = setMode === 'rename' ? invoke('set_rename', { id: cur, name }) : invoke('set_new', { name, copy: setMode === 'copy' });
+        const was = setMode; setMode = null;
+        call.then(async v => { await refresh(v); await loadSets(); toast(was === 'rename' ? 'Renamed.' : was === 'copy' ? `Saved as ${name}. You're in the copy now.` : `${name} is open. Add its songs.`); }).catch(err);
+      };
+      ok.onclick = go; inp.onkeydown = e => { if (e.key === 'Enter') go(); };
+      f.append(inp, ok);
+      if (setMode === 'copy') f.append(el('p', 'hint', 'The copy keeps every song\'s key, arrangement, mix and transitions. Changes in one set never touch the other.'));
+      box.append(f); setTimeout(() => inp.focus(), 0);
+    }
+    if (setMode === 'delete') {
+      const others = list.filter(x => x.id !== cur);
+      const f = el('div', 'setform');
+      if (!others.length) f.append(el('p', 'hint', 'This is your only set.'));
+      others.forEach(x => {
+        const r = el('div', 'setdel'); r.append(el('span', null, x.name));
+        const b = el('button', 'btn small danger', 'Delete'); b.onclick = () => { if (!confirm(`Delete the set "${x.name}"? Its songs' folders stay; only this set and its song settings go.`)) return; invoke('set_delete', { id: x.id }).then(async v => { await refresh(v); await loadSets(); toast('Deleted.'); }).catch(err); };
+        r.append(b); f.append(r);
+      });
+      box.append(f);
+    }
+  }
   function renderSetlist() {
+    renderSetBar();
     const ol = $('#songs'); ol.innerHTML = '';
     if (!V.setlist.length) ol.append(el('li', 'hint', 'No songs yet.'));
     V.setlist.forEach((s, i) => {
@@ -1841,7 +1896,7 @@
   const placeDrawers = () => document.documentElement.style.setProperty('--bar-b', Math.round(document.querySelector('.bar').getBoundingClientRect().bottom) + 'px');
   window.addEventListener('resize', placeDrawers); placeDrawers();
   const drawers = { setBtn: '#setDrawer', songBtn: '#songDrawer', setupBtn: '#setupDrawer', checkSetBtn: '#checkDrawer' };
-  function openDrawer(id) { placeDrawers(); Object.values(drawers).forEach(d => { $(d).hidden = d !== id || !$(d).hidden; }); if (id === '#setupDrawer') invoke('app_state').then(refresh); if (id === '#checkDrawer' && !$(id).hidden) runCheck(); }
+  function openDrawer(id) { placeDrawers(); Object.values(drawers).forEach(d => { $(d).hidden = d !== id || !$(d).hidden; }); if (id === '#setupDrawer') invoke('app_state').then(refresh); if (id === '#setDrawer' && !$(id).hidden) { setMode = null; loadSets(); } if (id === '#checkDrawer' && !$(id).hidden) runCheck(); }
   Object.entries(drawers).forEach(([b, d]) => { $('#' + b).onclick = () => openDrawer(d); });
   document.querySelectorAll('[data-close]').forEach(b => { b.onclick = () => { b.closest('.drawer').hidden = true; }; });
   const anyDrawer = () => Object.values(drawers).some(d => !$(d).hidden);

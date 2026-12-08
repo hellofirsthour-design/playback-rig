@@ -746,3 +746,13 @@ body.live-mode .bar .lcd { display: none }
 .cmix.off { opacity: .5 }
 .cmrow { display: grid; grid-template-columns: 54px 1fr 44px; align-items: center; gap: 8px }
 .cmrow input[type=range] { width: 100% }
+
+/* Saved sets */
+.setbar { display: grid; gap: 8px; padding-bottom: 10px; border-bottom: 1px solid var(--line) }
+.setrow select { width: 100%; font: 700 14px var(--f-body) }
+.setacts { display: flex; gap: 6px; flex-wrap: wrap }
+.btn.small { padding: 5px 10px; font-size: 12px }
+.setform { display: grid; gap: 6px; grid-template-columns: 1fr auto; align-items: center }
+.setform .hint, .setform .setdel { grid-column: 1 / -1 }
+.setdel { display: flex; justify-content: space-between; align-items: center; gap: 8px; font-size: 13px }
+#lvSetName { overflow: hidden; text-overflow: ellipsis; white-space: nowrap }

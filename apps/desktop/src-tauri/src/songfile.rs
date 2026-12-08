@@ -286,6 +286,24 @@ pub fn band_part(name: &str) -> Option<&'static str> {
     }
 }
 
+/// The open set's folder of song settings (see `SongFile::path`); None = the song folders'.
+static SONG_STORE: std::sync::RwLock<Option<PathBuf>> = std::sync::RwLock::new(None);
+
+pub fn set_song_store(dir: Option<PathBuf>) {
+    *SONG_STORE.write().unwrap_or_else(|e| e.into_inner()) = dir;
+}
+
+/// A stable name for a song folder (its path), for the set's copy of its settings.
+pub fn folder_key(folder: &Path) -> String {
+    let mut h = 0xcbf29ce484222325u64;
+    for b in folder.to_string_lossy().as_bytes() {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    let name: String = folder.file_name().and_then(|n| n.to_str()).unwrap_or("song").chars().filter(|c| c.is_ascii_alphanumeric() || *c == ' ' || *c == '-').take(40).collect();
+    format!("{} {h:016x}", name.trim())
+}
+
 /// One writer at a time for the app's own files (settings, songs, the session).
 static WRITES: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
@@ -472,8 +490,25 @@ pub fn parse_folder_name(title: &str) -> (String, Option<String>, Option<f64>) {
 }
 
 impl SongFile {
+    /// Where a song's settings live. With a saved set open, each set keeps its own copy of
+    /// every song's settings (key, arrangement, mix, transitions…), started from the song
+    /// folder's own `rig-song.json` the first time the set uses the song.
     pub fn path(folder: &Path) -> PathBuf {
-        folder.join(FILE_NAME)
+        let store = SONG_STORE.read().unwrap_or_else(|e| e.into_inner()).clone();
+        Self::path_in(store.as_deref(), folder)
+    }
+
+    fn path_in(store: Option<&Path>, folder: &Path) -> PathBuf {
+        let own = folder.join(FILE_NAME);
+        let Some(dir) = store else { return own };
+        let p = dir.join(format!("{}.json", folder_key(folder)));
+        if !p.exists() {
+            let _ = std::fs::create_dir_all(&dir);
+            if own.exists() {
+                let _ = std::fs::copy(&own, &p);
+            }
+        }
+        p
     }
 
     /// Reads `rig-song.json` if present, then reconciles it with the audio files actually
@@ -904,6 +939,24 @@ impl SongFile {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn each_set_keeps_its_own_copy_of_a_songs_settings() {
+        let root = std::env::temp_dir().join(format!("rig-store-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let song = root.join("O Come");
+        std::fs::create_dir_all(&song).unwrap();
+        std::fs::write(song.join(FILE_NAME), r#"{"name":"O Come","bpm":318,"transpose":0}"#).unwrap();
+        let (a, b) = (root.join("sets/christmas/songs"), root.join("sets/sunday/songs"));
+        let pa = SongFile::path_in(Some(&a), &song);
+        let pb = SongFile::path_in(Some(&b), &song);
+        assert!(pa.exists() && pb.exists(), "each set starts from the song folder's settings");
+        std::fs::write(&pa, r#"{"name":"O Come","bpm":318,"transpose":2}"#).unwrap();
+        assert!(std::fs::read_to_string(&pb).unwrap().contains("\"transpose\":0"), "Sunday's copy isn't touched");
+        assert!(std::fs::read_to_string(song.join(FILE_NAME)).unwrap().contains("\"transpose\":0"), "nor is the song folder's");
+        assert_eq!(SongFile::path_in(None, &song), song.join(FILE_NAME));
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn a_half_written_file_falls_back_to_the_last_good_one() {

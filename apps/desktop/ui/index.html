@@ -96,7 +96,7 @@
     </div>
   </div>
   <aside class="lset">
-    <div class="lbl">Set</div>
+    <div class="lbl" id="lvSetName">Set</div>
     <ol id="lvSet"></ol>
     <div class="nextsong screen" id="lvNextSong" hidden></div>
     <div class="band" id="lvBand"></div>
@@ -116,6 +116,7 @@
 <!-- Set list -->
 <aside class="drawer left" id="setDrawer" hidden>
   <div class="dhead"><h2>Set</h2><button class="ib" data-close>Close</button></div>
+  <div class="setbar" id="setBar"></div>
   <ol class="songs" id="songs"></ol>
   <div class="row"><button class="btn" id="addSongs">Add song folders</button><button class="btn" id="newClick">New click song</button></div>
   <p class="hint">Each song is a folder of stems, like an unzipped MultiTracks download. The app reads the Click and Guide to set up tempo and sections.</p>

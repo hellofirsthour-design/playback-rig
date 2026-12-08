@@ -16,6 +16,7 @@ mod render_cache;
 mod model;
 mod pads;
 mod preflight;
+mod sets;
 mod songfile;
 mod stretch;
 mod transition;
@@ -85,6 +86,8 @@ struct Settings {
     band: Vec<String>,
     /// The Drummer: level, tempo and feel when it plays on its own, how hard it plays.
     drum: DrumSettings,
+    /// The saved set that's open (see sets.rs); its songs are `setlist`.
+    set_id: Option<String>,
     /// The Drummer is playing over a song: the song's drums and percussion are quiet.
     #[serde(skip)]
     drummer_over_song: bool,
@@ -381,6 +384,7 @@ impl Default for Settings {
             bus_list: vec![],
             band: vec![],
             drum: DrumSettings::default(),
+            set_id: None,
             drummer_over_song: false,
             bus_of_track: Default::default(),
         };
@@ -719,7 +723,110 @@ impl AppState {
         let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
         let s = self.settings.lock().unwrap_or_else(|e| e.into_inner()).clone();
         write_json(&self.core.config_dir.join("settings.json"), &s);
+        // The open set follows: its songs, where it is, Live tonight.
+        if let Some(id) = &s.set_id {
+            let name = sets::read(&self.core.config_dir, id).map(|x| x.name).unwrap_or_else(|| "My set".into());
+            let set = sets::SetFile { name, setlist: s.setlist.clone(), current: s.current, band: s.band.clone(), modified: 0 };
+            if let Err(e) = sets::write(&self.core.config_dir, id, &set) {
+                eprintln!("{e}");
+            }
+        }
     }
+}
+
+/* ---------------- saved sets ---------------- */
+
+#[tauri::command]
+fn sets_list(state: State<'_, AppState>) -> Vec<sets::SetInfo> {
+    sets::list(&state.core.config_dir)
+}
+
+/// Opens a saved set (stopped only): its songs, where it was, its Live tonight, and its
+/// own song settings.
+#[tauri::command]
+fn set_open(state: State<'_, AppState>, id: String) -> Result<AppView, String> {
+    if state.core.playing() {
+        return Err("Stop playback to open another set.".into());
+    }
+    let cfg = state.core.config_dir.clone();
+    let target = sets::read(&cfg, &id).ok_or("That set couldn't be opened.")?;
+    flush_saves(&state);
+    state.save_settings(); // the set you're leaving keeps where it was
+    open_set_now(&state, &id, &target);
+    Ok(view(&state))
+}
+
+fn open_set_now(state: &AppState, id: &str, target: &sets::SetFile) {
+    {
+        let mut s = state.settings.lock().unwrap_or_else(|e| e.into_inner());
+        s.setlist = target.setlist.clone();
+        s.current = target.current.filter(|c| *c < target.setlist.len());
+        s.band = target.band.iter().filter(|b| songfile::BAND_PARTS.contains(&b.as_str())).cloned().collect();
+        s.set_id = Some(id.to_string());
+        s.drummer_over_song = false;
+    }
+    songfile::set_song_store(Some(sets::songs_dir(&state.core.config_dir, id)));
+    // Nothing from the other set stays loaded.
+    *state.song.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    *state.jump_to.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    *state.recovered.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    {
+        let mut n = state.next.lock().unwrap_or_else(|e| e.into_inner());
+        *n = NextSong::default();
+    }
+    if let Some(o) = state.core.output.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        o.send(ToAudio::Unqueue);
+    }
+    state.save_settings();
+}
+
+/// A new set: empty, or (`copy`) a copy of the open one with all its song settings ("Save as").
+#[tauri::command]
+fn set_new(state: State<'_, AppState>, name: String, copy: bool) -> Result<AppView, String> {
+    if state.core.playing() {
+        return Err("Stop playback to start another set.".into());
+    }
+    let name = name.trim().chars().take(60).collect::<String>();
+    let name = if name.is_empty() { "New set".to_string() } else { name };
+    let cfg = state.core.config_dir.clone();
+    flush_saves(&state);
+    state.save_settings();
+    let id = sets::new_id(&cfg, &name);
+    let cur = state.settings.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let set = if copy {
+        if let Some(from) = &cur.set_id {
+            sets::copy_songs(&cfg, from, &id)?;
+        }
+        sets::SetFile { name, setlist: cur.setlist.clone(), current: cur.current, band: cur.band.clone(), modified: 0 }
+    } else {
+        sets::SetFile { name, ..Default::default() }
+    };
+    sets::write(&cfg, &id, &set)?;
+    open_set_now(&state, &id, &set);
+    Ok(view(&state))
+}
+
+#[tauri::command]
+fn set_rename(state: State<'_, AppState>, id: String, name: String) -> Result<AppView, String> {
+    let cfg = state.core.config_dir.clone();
+    let mut set = sets::read(&cfg, &id).ok_or("That set couldn't be found.")?;
+    let name = name.trim().chars().take(60).collect::<String>();
+    if name.is_empty() {
+        return Err("Give the set a name.".into());
+    }
+    set.name = name;
+    sets::write(&cfg, &id, &set)?;
+    Ok(view(&state))
+}
+
+/// Deletes a saved set (never the open one).
+#[tauri::command]
+fn set_delete(state: State<'_, AppState>, id: String) -> Result<AppView, String> {
+    if state.settings.lock().unwrap_or_else(|e| e.into_inner()).set_id.as_deref() == Some(id.as_str()) {
+        return Err("Open another set before deleting this one.".into());
+    }
+    sets::delete(&state.core.config_dir, &id)?;
+    Ok(view(&state))
 }
 
 fn write_json<T: Serialize>(path: &Path, v: &T) {
@@ -2000,6 +2107,8 @@ struct AppView {
     all_buses: Vec<BusOut>,
     /// An Anthropic API key is saved (the arrangement assistant can be used).
     has_api_key: bool,
+    /// The open saved set: (id, name).
+    set: Option<(String, String)>,
 }
 
 #[derive(Serialize)]
@@ -2142,6 +2251,10 @@ fn view(state: &AppState) -> AppView {
         song_mix: !bus_mix.is_empty(),
         all_buses,
         has_api_key: read_key(&state.core).is_some(),
+        set: s.set_id.clone().map(|id| {
+            let name = sets::read(&state.core.config_dir, &id).map(|x| x.name).unwrap_or_else(|| "My set".into());
+            (id, name)
+        }),
     }
 }
 
@@ -3910,6 +4023,29 @@ fn main() {
                 write_json(&dir.join("settings.json"), &settings);
             }
             let _ = RENDERS.set(data_dir.join("renders"));
+            // Saved sets: the first time, the set as it is becomes the first saved set
+            // (its songs keep the settings they have now).
+            let open = settings.set_id.clone().filter(|id| sets::read(&dir, id).is_some());
+            let id = match open {
+                Some(id) => id,
+                None => {
+                    let id = sets::new_id(&dir, "My set");
+                    let set = sets::SetFile { name: "My set".into(), setlist: settings.setlist.clone(), current: settings.current, band: settings.band.clone(), modified: 0 };
+                    if sets::write(&dir, &id, &set).is_ok() {
+                        for f in &settings.setlist {
+                            let own = f.join(songfile::FILE_NAME);
+                            if own.exists() {
+                                let _ = std::fs::create_dir_all(sets::songs_dir(&dir, &id));
+                                let _ = std::fs::copy(&own, sets::songs_dir(&dir, &id).join(format!("{}.json", songfile::folder_key(f))));
+                            }
+                        }
+                    }
+                    settings.set_id = Some(id.clone());
+                    write_json(&dir.join("settings.json"), &settings);
+                    id
+                }
+            };
+            songfile::set_song_store(Some(sets::songs_dir(&dir, &id)));
             let map: MidiMap = read_json(&dir.join("midi.json"));
             let recovered = read_json::<Session>(&dir.join("session.json")).recovered();
             let core = Arc::new(Core {
@@ -4035,6 +4171,11 @@ fn main() {
             midi_preset,
             set_band,
             check_set,
+            sets_list,
+            set_open,
+            set_new,
+            set_rename,
+            set_delete,
             drummer,
             drum_download,
             midi_learn,
