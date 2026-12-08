@@ -373,3 +373,45 @@ pub struct Prelude {
     /// tempo between them is linear. The last one is where the prelude hands back.
     pub map: Vec<(u64, u64)>,
 }
+
+/// The click's levels by where each click falls, like Playback's click mixer: the bar's
+/// first beat, the other beats, the 8th notes between them and the 16ths. Half-time keeps
+/// every other beat (1 and 3 in 4/4). Applies to the song's click track (each recorded
+/// click is turned up or down by where it lands on the song's grid) and the built-in click.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ClickMix {
+    pub accent: f32,
+    pub beat: f32,
+    pub eighth: f32,
+    pub sixteenth: f32,
+    pub half: bool,
+}
+
+impl Default for ClickMix {
+    fn default() -> Self {
+        ClickMix { accent: 1.0, beat: 1.0, eighth: 1.0, sixteenth: 1.0, half: false }
+    }
+}
+
+impl ClickMix {
+    pub fn is_plain(&self) -> bool {
+        *self == ClickMix::default()
+    }
+    /// The level for the 16th-note grid point `k` (0 = the song's first downbeat) in a bar
+    /// of `bpb` beats.
+    pub fn gain(&self, k: i64, bpb: i64) -> f32 {
+        let g = |x: f32| if x.is_finite() { x.clamp(0.0, 2.0) } else { 1.0 };
+        if k.rem_euclid(4) != 0 {
+            return if k.rem_euclid(2) == 0 { g(self.eighth) } else { g(self.sixteenth) };
+        }
+        let beat = k.div_euclid(4);
+        if beat.rem_euclid(bpb.max(1)) == 0 {
+            return g(self.accent);
+        }
+        if self.half && beat.rem_euclid(bpb.max(1)).rem_euclid(2) == 1 {
+            return 0.0;
+        }
+        g(self.beat)
+    }
+}

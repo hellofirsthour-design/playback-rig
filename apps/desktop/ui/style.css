@@ -740,3 +740,9 @@ body.live-mode .bar .lcd { display: none }
 .keypop .krow { display: flex; align-items: center; gap: 8px }
 .keypop .kval { flex: 1; text-align: center; font: 800 16px var(--f-mono) }
 #lvKey.mod { color: var(--cue) }
+
+/* Click mix */
+.cmix { display: grid; gap: 4px }
+.cmix.off { opacity: .5 }
+.cmrow { display: grid; grid-template-columns: 54px 1fr 44px; align-items: center; gap: 8px }
+.cmrow input[type=range] { width: 100% }

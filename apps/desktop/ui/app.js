@@ -530,7 +530,26 @@
       const sd = seg(divs, V.song ? (V.song.click_div || 1) : 1, v => { V.song.click_div = v; send({ type: 'ClickDiv', div: v }); renderLiveTab(); }, 'Song click subdivision');
       if (!V.song) sd.querySelectorAll('button').forEach(x => { x.disabled = true; });
       r3.append(el('span', 'plbl', 'Clicks'), sd);
-      sc.append(r1, r2, r3, el('p', 'hint', 'Clicks per beat, saved with the song: 1/8 for a slow song so you don\'t have to double the tempo. The in-between clicks are softer. Its output is set once for every song in Setup → Outputs.'));
+      // The click mix (like Playback's): levels by where each click falls, for the song's
+      // click track and the built-in click. Half-time keeps beats 1 and 3.
+      const cm = { accent: 1, beat: 1, eighth: 1, sixteenth: 1, half: false, ...((V.song && V.song.click_mix) || {}) };
+      const sendMix = () => { if (V.song) V.song.click_mix = { ...cm }; send({ type: 'ClickMix', mix: { ...cm } }); };
+      const mix = el('div', 'cmix'); if (!V.song) mix.classList.add('off');
+      [['accent', 'Accent', 'Beat 1 of each bar'], ['beat', '1/4', 'The other beats'], ['eighth', '1/8', 'The 8th notes between beats'], ['sixteenth', '1/16', 'The 16th notes']].forEach(([k, t, tip]) => {
+        const row = el('label', 'cmrow'); row.title = tip;
+        const r = el('input'); r.type = 'range'; r.min = 0; r.max = 1.5; r.step = 0.05; r.value = cm[k]; r.disabled = !V.song; r.setAttribute('aria-label', `Click ${t} level`);
+        const v = el('span', 'cval', cm[k] === 0 ? 'off' : Math.round(cm[k] * 100) + '%');
+        r.oninput = () => { cm[k] = +r.value; v.textContent = cm[k] === 0 ? 'off' : Math.round(cm[k] * 100) + '%'; sendMix(); };
+        r.ondblclick = () => { r.value = cm[k] = 1; v.textContent = '100%'; sendMix(); };
+        row.append(el('span', 'plbl', t), r, v); mix.append(row);
+      });
+      const half = el('button', 'tog' + (cm.half ? ' on' : ''), 'Half-time'); half.disabled = !V.song;
+      half.title = 'Keeps beats 1 and 3 (for a click that feels twice as fast as the song)';
+      half.onclick = () => { cm.half = !cm.half; sendMix(); renderLiveTab(); };
+      const reset = el('button', 'btn', 'Reset'); reset.disabled = !V.song; reset.title = 'Every click back to full level';
+      reset.onclick = () => { Object.assign(cm, { accent: 1, beat: 1, eighth: 1, sixteenth: 1, half: false }); sendMix(); renderLiveTab(); };
+      const mrow = el('div', 'crow'); mrow.append(half, reset);
+      sc.append(r1, r2, r3, el('div', 'lbl', 'Click mix · this song'), mix, mrow, el('p', 'hint', 'Clicks per beat, saved with the song: 1/8 for a slow song so you don\'t have to double the tempo. The in-between clicks are softer. Its output is set once for every song in Setup → Outputs.'));
       // The free click: a click with no song.
       const c = el('div', 'ccard');
       c.append(el('div', 'lbl', 'Click with no song'));
@@ -1881,8 +1900,9 @@
   };
   // A picker or switch gives the keyboard back once it's been used, so Space and the arrows
   // go to the transport, not to a routing menu, mid-song.
-  document.addEventListener('change', e => { if (e.target.matches('select,input[type=checkbox],input[type=radio]')) e.target.blur(); });
-  document.addEventListener('keydown', e => {
+  document.addEventListener('change', e => { if (e.target instanceof Element && e.target.matches('select,input[type=checkbox],input[type=radio]')) e.target.blur(); });
+  document.addEventListener('keydown', e0 => {
+    const e = e0.target instanceof Element ? e0 : { key: e0.key, repeat: e0.repeat, metaKey: e0.metaKey, ctrlKey: e0.ctrlKey, altKey: e0.altKey, target: document.body, preventDefault: () => e0.preventDefault() };
     // In a form control the keys are its own, except Escape on a switch, picker or slider:
     // that still closes the open panel.
     if (e.target.closest('input,select,textarea')) {

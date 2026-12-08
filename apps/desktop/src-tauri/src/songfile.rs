@@ -178,6 +178,9 @@ pub struct SongFile {
     /// triplets, 4 sixteenths). Slow songs can click eighths instead of doubling the tempo.
     #[serde(default = "one_u8")]
     pub click_div: u8,
+    /// The click's levels by where each click falls (Playback's click mixer), this song.
+    #[serde(default, skip_serializing_if = "rig_engine::ClickMix::is_plain")]
+    pub click_mix: rig_engine::ClickMix,
     pub markers: Vec<Marker>,
     pub stems: Vec<StemFile>,
     /// Empty means "as recorded".
@@ -491,6 +494,7 @@ impl SongFile {
                 key: key.unwrap_or_default(),
                 click: !files.iter().any(|f| is_click(&stem_name(f))),
                 click_div: 1,
+                click_mix: Default::default(),
                 markers: vec![Marker { name: "Top".into(), bar: 1 }],
                 stems: vec![],
                 arrangement: vec![],
@@ -1047,6 +1051,7 @@ mod tests {
             key: "D".into(),
             click: true,
             click_div: 1,
+                click_mix: Default::default(),
             markers: vec![Marker { name: "Verse".into(), bar: 1 }, Marker { name: "Chorus".into(), bar: 3 }],
             stems: vec![StemFile { file: "Drums.wav".into(), name: "Drums".into(), route: Route::Pair(0), gain: 1.0, muted: false }],
             arrangement: vec![
@@ -1124,6 +1129,7 @@ mod tests {
             key: "E".into(),
             click: true,
             click_div: 1,
+                click_mix: Default::default(),
             markers: vec![],
             stems: vec![],
             arrangement: vec![],

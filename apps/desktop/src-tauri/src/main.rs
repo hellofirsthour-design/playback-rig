@@ -1377,6 +1377,7 @@ fn mix_commands(settings: &Settings, l: &Loaded, ch: usize) -> Vec<Command> {
         Command::SetJoinTail(blend_frames(settings.blend, l)),
         Command::SetEndAfter(medley_exit(l)),
         Command::SetClickDiv(l.file.click_div),
+        Command::SetClickMix(l.file.click_mix),
     ];
     for (i, st) in l.file.stems.iter().enumerate() {
         let (g, m, r) = effective(settings, &l.file, st);
@@ -1804,6 +1805,7 @@ struct SongView {
     key: String,
     click: bool,
     click_div: u8,
+    click_mix: rig_engine::ClickMix,
     seconds: f64,
     sample_rate: u32,
     markers: Vec<Marker>,
@@ -1868,6 +1870,7 @@ impl SongView {
             key: l.file.key.clone(),
             click: l.file.click,
             click_div: l.file.click_div,
+            click_mix: l.file.click_mix,
             seconds: l.length as f64 / l.sample_rate as f64,
             sample_rate: l.sample_rate,
             markers: l.file.markers.clone(),
@@ -2458,6 +2461,7 @@ enum UiCmd {
     Blend { blend: Blend },
     Announce { on: bool },
     ClickDiv { div: u8 },
+    ClickMix { mix: rig_engine::ClickMix },
     ClickRoute { route: Route },
     StemGain { stem: usize, gain: f32 },
     StemMute { stem: usize, muted: bool },
@@ -2589,6 +2593,13 @@ fn cmd(state: State<'_, AppState>, c: UiCmd) -> Result<(), String> {
                 s.count_in = on;
                 save_settings = true;
                 core.send(Command::SetCountIn(on));
+            }
+            UiCmd::ClickMix { mix } => {
+                if let Some(l) = song.as_mut() {
+                    l.file.click_mix = mix;
+                    save_song = true;
+                }
+                core.send(Command::SetClickMix(mix));
             }
             UiCmd::ClickDiv { div } => {
                 let div = div.clamp(1, 4);

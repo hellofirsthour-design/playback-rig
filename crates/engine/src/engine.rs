@@ -2,7 +2,7 @@
 //! locks or blocks. Commands come in through `handle`, which the host calls from
 //! the audio thread after draining a lock-free queue.
 
-use crate::model::{Arrangement, KeyLayer, Route, Section, Song, StemAudio, StemInfo};
+use crate::model::{Arrangement, ClickMix, KeyLayer, Route, Section, Song, StemAudio, StemInfo};
 use serde::{Deserialize, Serialize};
 
 /// When a queued jump happens.
@@ -77,6 +77,8 @@ pub enum Command {
     /// The built-in click's subdivision: clicks per beat (1 = quarters, 2 = eighths,
     /// 3 = triplets, 4 = sixteenths). The in-between clicks are softer and lower.
     SetClickDiv(u8),
+    /// The click's levels by where each click falls (accent, beats, 8ths, 16ths, half-time).
+    SetClickMix(ClickMix),
 }
 
 /// Second-order high-pass (RBJ, Q 0.707): [b0, b1, b2, a1, a2], normalized.
@@ -207,6 +209,7 @@ pub struct Engine {
     settle_gain: f32,
     ring_at: Option<(u64, u64)>,
     click_div: u32,
+    click_mix: ClickMix,
 }
 
 impl Engine {
@@ -252,6 +255,7 @@ impl Engine {
             settle_gain: 1.0,
             ring_at: None,
             click_div: 1,
+            click_mix: ClickMix::default(),
             song,
             arr,
             stems,
@@ -416,6 +420,7 @@ impl Engine {
             Command::SetJoinTail(n) => self.tail_frames = n,
             Command::SetExitRing(n) => self.exit_ring = n,
             Command::SetClickDiv(d) => self.click_div = d.clamp(1, 4) as u32,
+            Command::SetClickMix(m) => self.click_mix = m,
             Command::SetSettle(n, g) => {
                 self.settle_len = n;
                 self.settle_gain = if g.is_finite() { g.clamp(0.0, 1.0) } else { 1.0 };
@@ -800,11 +805,16 @@ impl Engine {
 
     /// 2 = the bar's downbeat, 1 = a beat, 0 = a subdivision between beats.
     fn trigger_click(&mut self, level: u8) {
+        self.trigger_click_at(level, 1.0);
+    }
+
+    fn trigger_click_at(&mut self, level: u8, gain: f32) {
         let (f, amp) = match level {
             2 => (1760.0, 0.9),
             1 => (1175.0, 0.9),
             _ => (880.0, 0.45),
         };
+        let amp = amp * gain;
         self.click = ClickVoice {
             phase: 0.0,
             step: std::f32::consts::TAU * f / self.sr,
@@ -1024,6 +1034,15 @@ impl Engine {
             }
             // Stems.
             let src = self.section(self.item).start + self.fpos;
+            // The click track's level here: each recorded click by where it lands (its window
+            // opens 10 ms before the grid point, so the whole click gets one level).
+            let click_track = if self.click_mix.is_plain() {
+                1.0
+            } else {
+                let early = (0.01 * self.sr) as f64;
+                let k = (self.song.beat_pos(src as f64 + early) * 4.0).floor() as i64;
+                self.click_mix.gain(k, bpb)
+            };
             for i in 0..self.stems.len() {
                 let t = self.target_gain(i);
                 let g = &mut self.gains[i];
@@ -1034,7 +1053,7 @@ impl Engine {
                 }
                 let ce = if self.ring_ok[i] && rings { 1.0 } else { cut_env };
                 let cue = self.is_click[i] || Some(i) == self.song.guide_stem;
-                let gg = *g * env * ce * if self.is_click[i] { 1.0 } else { tracks } * if cue { 1.0 } else { settle };
+                let gg = *g * env * ce * if self.is_click[i] { click_track } else { tracks } * if cue { 1.0 } else { settle };
                 if gg == 0.0 {
                     continue;
                 }
@@ -1078,7 +1097,16 @@ impl Engine {
             let sub = pos.floor() as i64;
             if self.click_on && pos >= 0.0 && self.last_beat != Some(sub) && src as f64 - self.song.beat_frame(sub as f64 / div as f64) < 1.0 {
                 let level = if sub.rem_euclid(bpb * div) == 0 { 2 } else if sub.rem_euclid(div) == 0 { 1 } else { 0 };
-                self.trigger_click(level);
+                // Where it falls on the 16th grid (triplets count as 8ths), for the click mix.
+                let k16 = sub.div_euclid(div) * 4 + match (div, sub.rem_euclid(div)) {
+                    (_, 0) => 0,
+                    (2, _) | (3, _) => 2,
+                    (_, r) => r,
+                };
+                let g = self.click_mix.gain(k16, bpb);
+                if g > 0.0 {
+                    self.trigger_click_at(level, g);
+                }
             }
             self.last_beat = Some(sub);
             let c = self.click_sample() * self.click_gain * master;
@@ -1867,6 +1895,56 @@ mod tests {
         e.swap_arrangement(&mut short, 0);
         assert!(e.frames_left().is_some_and(|f| f > 0 && f <= 16000));
         let _ = run(&mut e, 20000);
+    }
+
+    #[test]
+    fn the_click_track_is_turned_up_or_down_by_where_each_click_falls() {
+        // 60 BPM at SR 1000: beats every 1000 frames, 8ths at +500, 16ths at +250. The click
+        // track is a constant 1.0 on output 1, so every frame shows the level it got.
+        let mut e = rig_with_click();
+        e.handle(Command::SetClickMix(ClickMix { accent: 1.0, beat: 0.5, eighth: 0.0, sixteenth: 0.25, half: false }));
+        e.handle(Command::Play);
+        let out = run(&mut e, 8000);
+        let at = |f: usize| out[1][f];
+        assert!((at(100) - 1.0).abs() < 0.02, "beat 1: accent {}", at(100));
+        assert!((at(1100) - 0.5).abs() < 0.02, "beat 2: {}", at(1100));
+        assert!(at(1600).abs() < 0.02, "the 8th after beat 2 is off: {}", at(1600));
+        assert!((at(1300) - 0.25).abs() < 0.02, "a 16th: {}", at(1300));
+        assert!((at(995) - 0.5).abs() < 0.02, "a click's window opens just before its beat: {}", at(995));
+        assert!((at(4100) - 1.0).abs() < 0.02, "bar 2's downbeat: {}", at(4100));
+    }
+
+    #[test]
+    fn half_time_keeps_beats_one_and_three() {
+        let mut e = rig_with_click();
+        e.handle(Command::SetClickMix(ClickMix { half: true, ..ClickMix::default() }));
+        e.handle(Command::Play);
+        let out = run(&mut e, 4000);
+        assert!(out[1][100] > 0.9 && out[1][2100] > 0.9, "1 and 3 stay");
+        assert!(out[1][1100] < 0.02 && out[1][3100] < 0.02, "2 and 4 go");
+    }
+
+    #[test]
+    fn the_built_in_click_follows_the_click_mix() {
+        // Built-in click in 8ths with the 8ths off: only the four beats sound.
+        let mut e = rig(None);
+        e.handle(Command::SetStemMute(0, true));
+        e.handle(Command::SetClick(true));
+        e.handle(Command::SetClickRoute(Route::Mono(1)));
+        e.handle(Command::SetClickDiv(2));
+        e.handle(Command::SetClickMix(ClickMix { eighth: 0.0, ..ClickMix::default() }));
+        e.handle(Command::Play);
+        let out = run(&mut e, 4000);
+        let ch1 = &out[1];
+        let mut onsets = vec![];
+        let mut quiet = 1000;
+        for (i, v) in ch1.iter().enumerate() {
+            if v.abs() > 0.01 && quiet > 20 {
+                onsets.push(i);
+            }
+            quiet = if v.abs() > 0.001 { 0 } else { quiet + 1 };
+        }
+        assert_eq!(onsets.len(), 4, "{onsets:?}");
     }
 
     #[test]
