@@ -259,7 +259,7 @@ pub fn list_outputs() -> Vec<OutputInfo> {
 /// Opens an output (by name, or the system default) using all of its channels.
 pub fn open(name: Option<String>, status: Arc<Mutex<Option<Snapshot>>>, segues: Arc<AtomicU64>, metro_on: Arc<std::sync::atomic::AtomicBool>, levels: Arc<Mutex<[f32; 64]>>, master: Arc<std::sync::atomic::AtomicU32>, drum_state: Arc<Mutex<DrumState>>, on_error: impl Fn(String, bool) + Send + 'static) -> Result<Output, String> {
     let (tx, mut rx) = rtrb::RingBuffer::<ToAudio>::new(1024);
-    let (mut gtx, garbage) = rtrb::RingBuffer::<Garbage>::new(32);
+    let (mut gtx, garbage) = rtrb::RingBuffer::<Garbage>::new(256);
     let (stop_tx, stop_rx) = mpsc::channel::<()>();
     let (ready_tx, ready_rx) = mpsc::channel::<Result<OpenOutput, String>>();
 
@@ -451,6 +451,9 @@ pub fn open(name: Option<String>, status: Arc<Mutex<Option<Snapshot>>>, segues: 
 pub fn limit(x: f32) -> f32 {
     const KNEE: f32 = 0.891; // -1 dBFS
     let a = x.abs();
+    if a.is_nan() {
+        return 0.0; // one bad sample from a damaged file never reaches the speakers
+    }
     if a <= KNEE {
         return x;
     }
@@ -693,6 +696,7 @@ mod tests {
     #[test]
     fn the_output_never_clips_and_is_untouched_below_minus_one_db() {
         assert_eq!(limit(0.5), 0.5);
+        assert_eq!(limit(f32::NAN), 0.0, "a bad sample is silenced, not sent on");
         assert_eq!(limit(-0.89), -0.89);
         for x in [0.95f32, 1.0, 1.5, 3.0, 10.0] {
             let y = limit(x);

@@ -579,7 +579,7 @@ impl Drummer {
         if s == 0 {
             // Bar line: what was asked for comes in now.
             if let Some((Cue::Build, start)) = self.active {
-                if (self.step - start) / bar_steps >= 2 {
+                if self.step.saturating_sub(start) / bar_steps >= 2 {
                     self.active = None;
                     self.downbeat = Some(1.0);
                     self.intensity = self.intensity.max(0.95);
@@ -599,10 +599,11 @@ impl Drummer {
                     notes[1] = Some(Note { p: P::Kick, vel: 0.9 });
                 }
                 Some(Cue::Drop) => {
+                    self.active = None; // a drop in the middle of a build ends the build
                     notes[0] = Some(Note { p: P::CrashL, vel: 0.65 });
                     notes[1] = Some(Note { p: P::Kick, vel: 0.85 });
                     notes[2] = Some(Note { p: P::TomFloor, vel: 0.6 });
-                    self.intensity = 0.25;
+                    self.intensity = 0.18; // swells
                     self.level = 1;
                     self.step = 0; // the swells' 4-bar phrase starts over from this hit
                     return;
@@ -628,7 +629,7 @@ impl Drummer {
             self.level = target;
         }
         if let Some((Cue::Build, start)) = self.active {
-            let into = (self.step - start) / bar_steps;
+            let into = self.step.saturating_sub(start) / bar_steps;
             self.build(into, s, notes);
             return;
         }
@@ -700,7 +701,7 @@ impl Drummer {
             let look = LOOKAHEAD_MS * self.sr / 1000.0;
             while self.next_step_in < frames as f64 + look && self.running {
                 if let Some((from, to, start, steps)) = self.glide {
-                    let k = ((self.step - start.min(self.step)) as f64 / steps as f64).min(1.0);
+                    let k = ((self.step.saturating_sub(start)) as f64 / steps as f64).min(1.0);
                     let e = k * k * (3.0 - 2.0 * k);
                     self.bpm = from + (to - from) * e;
                     if k >= 1.0 {
@@ -1001,6 +1002,22 @@ mod tests {
         let on = onsets(&ears, sr);
         assert_eq!(on.len(), 4, "{on:?}");
         assert!((on[1] - 0.5).abs() < 0.003);
+    }
+
+    #[test]
+    fn a_drop_in_the_middle_of_a_build_drops() {
+        let sr = 48_000;
+        let mut d = Drummer::new(sr);
+        d.set_kit(kit(sr));
+        d.handle(DrumCmd::Tempo(120.0));
+        d.handle(DrumCmd::Intensity(0.7));
+        d.handle(DrumCmd::Start);
+        let _ = render(&mut d, 2.0, sr); // bar 1
+        d.handle(DrumCmd::Cue(Cue::Build));
+        let _ = render(&mut d, 2.5, sr); // into the build's first bar
+        d.handle(DrumCmd::Cue(Cue::Drop));
+        let _ = render(&mut d, 6.0, sr);
+        assert!(d.level() <= 1, "dropped to swells, not landed big: level {}", d.level());
     }
 
     #[test]

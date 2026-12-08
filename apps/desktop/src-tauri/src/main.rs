@@ -443,10 +443,10 @@ struct Core {
 
 impl Core {
     fn send(&self, c: Command) -> bool {
-        self.output.lock().unwrap().as_mut().map_or(false, |o| o.send(ToAudio::Cmd(c)))
+        self.output.lock().unwrap_or_else(|e| e.into_inner()).as_mut().map_or(false, |o| o.send(ToAudio::Cmd(c)))
     }
     fn snapshot(&self) -> Option<Snapshot> {
-        *self.status.lock().unwrap()
+        *self.status.lock().unwrap_or_else(|e| e.into_inner())
     }
     fn playing(&self) -> bool {
         self.snapshot().map_or(false, |s| s.playing)
@@ -455,7 +455,7 @@ impl Core {
         self.start.elapsed().as_millis() as u64
     }
     fn save_map(&self) {
-        let map = self.map.lock().unwrap().clone();
+        let map = self.map.lock().unwrap_or_else(|e| e.into_inner()).clone();
         write_json(&self.config_dir.join("midi.json"), &map);
     }
 }
@@ -501,6 +501,9 @@ struct AppState {
     drum_kit: Mutex<Option<(u32, rig_engine::drummer::Kit)>>,
     drum_loading: AtomicBool,
     drum_taps: Mutex<Vec<u64>>,
+    /// Saves waiting to be written (see `saver`).
+    save_song_due: AtomicBool,
+    save_settings_due: AtomicBool,
     /// The modulation last seen playing (semitones), so the pad follows it once.
     mod_semis: std::sync::atomic::AtomicI32,
     /// The APC mini's lights: its output port and what it's showing.
@@ -509,7 +512,7 @@ struct AppState {
 
 impl AppState {
     fn write_session(&self, next: Session) {
-        let mut cur = self.session.lock().unwrap();
+        let mut cur = self.session.lock().unwrap_or_else(|e| e.into_inner());
         if *cur != next {
             write_json(&self.core.config_dir.join("session.json"), &next);
             *cur = next;
@@ -676,9 +679,9 @@ fn song_key_pc(f: &SongFile) -> Option<u8> {
 /// Brings the pad in line with the switch and the song's key: fades in/out, or
 /// crossfades to the pad for a new key (decoded on a worker thread).
 fn pad_update(state: &AppState) -> Result<(), String> {
-    let on = *state.pad_on.lock().unwrap();
-    let s = state.settings.lock().unwrap().clone();
-    if let Some(o) = state.core.output.lock().unwrap().as_mut() {
+    let on = *state.pad_on.lock().unwrap_or_else(|e| e.into_inner());
+    let s = state.settings.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    if let Some(o) = state.core.output.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
         o.send(ToAudio::PadLevel(pads::level_gain(s.pad_level)));
         o.send(ToAudio::PadRoute(s.pad_route.unwrap_or(Route::Pair(0))));
         o.send(ToAudio::PadOn(on));
@@ -687,21 +690,21 @@ fn pad_update(state: &AppState) -> Result<(), String> {
         return Ok(());
     }
     let folder = s.pads_folder.clone().ok_or("Choose your pads folder in Setup → Pads first.")?;
-    let chosen = *state.pad_choice.lock().unwrap();
+    let chosen = *state.pad_choice.lock().unwrap_or_else(|e| e.into_inner());
     // A modulation moves the pad with the song (while it plays in the new key).
     let semis = state.core.snapshot().filter(|x| x.playing).map_or(0, |x| x.semis);
-    let song_pc = state.song.lock().unwrap().as_ref().and_then(|l| song_key_pc(&l.file)).map(|pc| ((pc as i32 + semis).rem_euclid(12)) as u8);
+    let song_pc = state.song.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|l| song_key_pc(&l.file)).map(|pc| ((pc as i32 + semis).rem_euclid(12)) as u8);
     let pc = chosen.or(song_pc).ok_or("This song has no key. Pick a pad key, or set the song's key in Song → Song details.")?;
-    if *state.pad_key.lock().unwrap() == Some(pc) {
+    if *state.pad_key.lock().unwrap_or_else(|e| e.into_inner()) == Some(pc) {
         return Ok(());
     }
     let file = pads::scan(&folder)[pc as usize].clone().ok_or(format!("There's no {} pad in your pads folder.", pads::NAMES[pc as usize]))?;
-    let sr = state.core.output.lock().unwrap().as_ref().map(|o| o.info.sample_rate).ok_or("No audio output is open.")?;
-    *state.pad_key.lock().unwrap() = Some(pc);
+    let sr = state.core.output.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|o| o.info.sample_rate).ok_or("No audio output is open.")?;
+    *state.pad_key.lock().unwrap_or_else(|e| e.into_inner()) = Some(pc);
     let core = state.core.clone();
     std::thread::spawn(move || {
         if let Ok(v) = decode::decode(&file, sr).and_then(|a| pads::make_voice(&a, sr)) {
-            if let Some(o) = core.output.lock().unwrap().as_mut() {
+            if let Some(o) = core.output.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
                 o.send(ToAudio::Pad(Box::new(v)));
             }
         }
@@ -711,19 +714,34 @@ fn pad_update(state: &AppState) -> Result<(), String> {
 
 impl AppState {
     fn save_settings(&self) {
-        let s = self.settings.lock().unwrap().clone();
+        // Saves from two threads can't land out of order: the copy is taken inside the save.
+        static ONE: Mutex<()> = Mutex::new(());
+        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+        let s = self.settings.lock().unwrap_or_else(|e| e.into_inner()).clone();
         write_json(&self.core.config_dir.join("settings.json"), &s);
     }
 }
 
 fn write_json<T: Serialize>(path: &Path, v: &T) {
     if let Ok(text) = serde_json::to_string_pretty(v) {
-        let _ = std::fs::write(path, text);
+        if let Err(e) = songfile::safe_write(path, &text) {
+            eprintln!("Couldn't save {}: {e}", path.display());
+        }
     }
 }
 
+/// Reads settings and the like; a damaged file falls back to its last good backup, and
+/// only then to the defaults (keeping the damaged file aside so it isn't overwritten).
 fn read_json<T: for<'a> Deserialize<'a> + Default>(path: &Path) -> T {
-    std::fs::read_to_string(path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
+    match songfile::read_with_backup(path, |t| serde_json::from_str::<T>(t).is_ok()) {
+        Some(t) => serde_json::from_str(&t).unwrap_or_default(),
+        None => {
+            if path.exists() {
+                let _ = std::fs::rename(path, path.with_extension("json.damaged"));
+            }
+            T::default()
+        }
+    }
 }
 
 /* ---------------- MIDI → engine ---------------- */
@@ -742,7 +760,7 @@ fn bus_level(s: &Settings, song: Option<&Loaded>, id: &str) -> (f32, bool) {
 /// Soft takeover for a controller fader (see midi::picks_up). Once it has taken over it
 /// stays in control until the level is changed some other way (the screen, a new song).
 fn take_over(core: &Core, key: &str, cur_gain: f32, cur_pos: f32, pos: f32, new_gain: f32) -> bool {
-    let mut m = core.pickup.lock().unwrap();
+    let mut m = core.pickup.lock().unwrap_or_else(|e| e.into_inner());
     let e = m.entry(key.to_string()).or_insert((None, None));
     let engaged = e.1.map_or(false, |g: f32| (g - cur_gain).abs() < 1e-4);
     let ok = engaged || midi::picks_up(cur_pos, e.0, pos);
@@ -764,7 +782,7 @@ fn dispatch(core: &Core, app: &AppHandle, ev: Event) {
         }
         Event::Level(Action::ClickLevel, v) => {
             let Some(st) = app.try_state::<AppState>() else { return };
-            let cur = st.settings.lock().unwrap().click_gain;
+            let cur = st.settings.lock().unwrap_or_else(|e| e.into_inner()).click_gain;
             let g = v * 1.5;
             if take_over(core, "click", cur, cur / 1.5, v, g) {
                 let _ = cmd(st, UiCmd::ClickGain { gain: g });
@@ -773,7 +791,7 @@ fn dispatch(core: &Core, app: &AppHandle, ev: Event) {
         }
         Event::Level(Action::PadLevel, v) => {
             let Some(st) = app.try_state::<AppState>() else { return };
-            let cur = st.settings.lock().unwrap().pad_level;
+            let cur = st.settings.lock().unwrap_or_else(|e| e.into_inner()).pad_level;
             let g = v * 1.5;
             if take_over(core, "pad", cur, cur / 1.5, v, g) {
                 let _ = pad_mix(st, Some(g), None);
@@ -785,8 +803,8 @@ fn dispatch(core: &Core, app: &AppHandle, ev: Event) {
             // on the same dB law, taking over only once it reaches the on-screen level.
             let Some(st) = app.try_state::<AppState>() else { return };
             let cur = {
-                let s = st.settings.lock().unwrap();
-                let song = st.song.lock().unwrap();
+                let s = st.settings.lock().unwrap_or_else(|e| e.into_inner());
+                let song = st.song.lock().unwrap_or_else(|e| e.into_inner());
                 s.bus_list.get(i).map(|b| (b.id.clone(), bus_level(&s, song.as_ref(), &b.id).0))
             };
             let Some((id, cur)) = cur else { return };
@@ -844,12 +862,14 @@ fn dispatch(core: &Core, app: &AppHandle, ev: Event) {
                 let _ = app.emit("pedal", "toggle-view");
             }
             Action::FadeOut => {
-                fade_out(&app.state::<AppState>(), 2.0);
+                if let Some(st) = app.try_state::<AppState>() {
+                    fade_out(&st, 2.0);
+                }
             }
             Action::FreeClick => {
-                let st = app.state::<AppState>();
+                let Some(st) = app.try_state::<AppState>() else { return };
                 let (bpm, bpb) = {
-                    let s = st.settings.lock().unwrap();
+                    let s = st.settings.lock().unwrap_or_else(|e| e.into_inner());
                     (s.free_click_bpm, s.free_click_bpb)
                 };
                 let on = !st.core.metro_on.load(Ordering::Acquire);
@@ -860,8 +880,8 @@ fn dispatch(core: &Core, app: &AppHandle, ev: Event) {
             Action::BusMute(i) => {
                 let Some(st) = app.try_state::<AppState>() else { return };
                 let cur = {
-                    let s = st.settings.lock().unwrap();
-                    let song = st.song.lock().unwrap();
+                    let s = st.settings.lock().unwrap_or_else(|e| e.into_inner());
+                    let song = st.song.lock().unwrap_or_else(|e| e.into_inner());
                     s.bus_list.get(i).map(|b| (b.id.clone(), bus_level(&s, song.as_ref(), &b.id).1))
                 };
                 if let Some((id, muted)) = cur {
@@ -871,7 +891,7 @@ fn dispatch(core: &Core, app: &AppHandle, ev: Event) {
             }
             Action::GotoBlock(i) => {
                 if let Some(st) = app.try_state::<AppState>() {
-                    let n = st.song.lock().unwrap().as_ref().map_or(0, |l| l.arr.items.len());
+                    let n = st.song.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, |l| l.arr.items.len());
                     if i < n {
                         let _ = cmd(st, UiCmd::Goto { block: i });
                     }
@@ -879,7 +899,7 @@ fn dispatch(core: &Core, app: &AppHandle, ev: Event) {
             }
             Action::BandPart(i) => {
                 if let (Some(st), Some(p)) = (app.try_state::<AppState>(), songfile::BAND_PARTS.get(i)) {
-                    let mut band = st.settings.lock().unwrap().band.clone();
+                    let mut band = st.settings.lock().unwrap_or_else(|e| e.into_inner()).band.clone();
                     if let Some(k) = band.iter().position(|b| b == p) {
                         band.remove(k);
                     } else {
@@ -895,7 +915,7 @@ fn dispatch(core: &Core, app: &AppHandle, ev: Event) {
             Action::CancelJump => {
                 core.send(Command::CancelJump);
                 if let Some(st) = app.try_state::<AppState>() {
-                    if st.jump_to.lock().unwrap().take().is_some() {
+                    if st.jump_to.lock().unwrap_or_else(|e| e.into_inner()).take().is_some() {
                         sync_next(app, &st);
                     }
                 }
@@ -909,7 +929,7 @@ fn dispatch(core: &Core, app: &AppHandle, ev: Event) {
                     Action::DrumBuild => DrumUi::Cue { cue: DrumCue::Build },
                     Action::DrumDrop => DrumUi::Cue { cue: DrumCue::Drop },
                     Action::DrumHit => DrumUi::Cue { cue: DrumCue::Hit },
-                    Action::DrumHalfTime => DrumUi::Half { on: !st.settings.lock().unwrap().drum.half },
+                    Action::DrumHalfTime => DrumUi::Half { on: !st.settings.lock().unwrap_or_else(|e| e.into_inner()).drum.half },
                     Action::DrumTap => DrumUi::Tap,
                     Action::DrumFaster => DrumUi::Faster,
                     Action::DrumLevel(n) => DrumUi::Level { level: n },
@@ -929,16 +949,22 @@ fn start_midi(core: &Arc<Core>, app: &AppHandle, name: &str) -> Result<midi_io::
     let core = core.clone();
     let app = app.clone();
     midi_io::open(name, move |bytes| {
-        let ev = core.map.lock().unwrap().handle(bytes, core.now_ms());
-        if let Some(ev) = ev {
-            dispatch(&core, &app, ev);
+        // A bug in handling one message must never take the app down mid-service.
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let ev = core.map.lock().unwrap_or_else(|e| e.into_inner()).handle(bytes, core.now_ms());
+            if let Some(ev) = ev {
+                dispatch(&core, &app, ev);
+            }
+        }));
+        if r.is_err() {
+            eprintln!("A MIDI message couldn't be handled; carrying on.");
         }
     })
 }
 
 fn open_output(core: &Core, app: &AppHandle, name: Option<String>) -> Result<OpenOutput, String> {
-    *core.output.lock().unwrap() = None; // close the old one first
-    *core.status.lock().unwrap() = None;
+    *core.output.lock().unwrap_or_else(|e| e.into_inner()) = None; // close the old one first
+    *core.status.lock().unwrap_or_else(|e| e.into_inner()) = None;
     let h = app.clone();
     let failed = core.audio_failed.clone();
     failed.store(false, Ordering::Release);
@@ -950,7 +976,7 @@ fn open_output(core: &Core, app: &AppHandle, name: Option<String>) -> Result<Ope
         }
     })?;
     let info = out.info.clone();
-    *core.output.lock().unwrap() = Some(out);
+    *core.output.lock().unwrap_or_else(|e| e.into_inner()) = Some(out);
     Ok(info)
 }
 
@@ -973,25 +999,25 @@ fn watch(app: AppHandle) {
 }
 
 fn watch_audio(app: &AppHandle, st: &AppState) {
-    let want = st.settings.lock().unwrap().output.clone();
-    let open = st.core.output.lock().unwrap().as_ref().map(|o| o.info.name.clone());
+    let want = st.settings.lock().unwrap_or_else(|e| e.into_inner()).output.clone();
+    let open = st.core.output.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|o| o.info.name.clone());
     let failed = st.core.audio_failed.load(Ordering::Acquire);
     let listed: Vec<String> = audio::list_outputs().into_iter().map(|o| o.name).collect();
     let playing = st.core.playing();
     match recover::audio_step(want.as_deref(), open.as_deref(), failed, &listed, playing) {
         recover::Step::Drop => {
-            *st.resume.lock().unwrap() = st.core.snapshot().map(|s| s.item);
-            *st.core.output.lock().unwrap() = None;
-            *st.core.status.lock().unwrap() = None;
+            *st.resume.lock().unwrap_or_else(|e| e.into_inner()) = st.core.snapshot().map(|s| s.item);
+            *st.core.output.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            *st.core.status.lock().unwrap_or_else(|e| e.into_inner()) = None;
             st.core.metro_on.store(false, Ordering::Release);
-            st.next.lock().unwrap().queued = None;
+            st.next.lock().unwrap_or_else(|e| e.into_inner()).queued = None;
             st.core.audio_lost.store(true, Ordering::Release);
             let _ = app.emit("connection", "audio-lost");
         }
         recover::Step::Open(name) => {
             if let Ok(info) = open_output(&st.core, app, name) {
-                st.settings.lock().unwrap().out_channels = info.channels;
-                if st.settings.lock().unwrap().switch_device(&info.name) {
+                st.settings.lock().unwrap_or_else(|e| e.into_inner()).out_channels = info.channels;
+                if st.settings.lock().unwrap_or_else(|e| e.into_inner()).switch_device(&info.name) {
                     st.save_settings();
                 }
                 reinstall(st);
@@ -1007,44 +1033,44 @@ fn watch_audio(app: &AppHandle, st: &AppState) {
 /// After the audio output reopened: the loaded song, the pad and the next song's queue
 /// go onto the new stream, stopped at the block that was playing.
 fn reinstall(st: &AppState) {
-    let (sr, ch) = match st.core.output.lock().unwrap().as_ref() {
+    let (sr, ch) = match st.core.output.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
         Some(o) => (o.info.sample_rate, o.info.channels),
         None => return,
     };
-    let reload = st.song.lock().unwrap().as_ref().filter(|l| l.sample_rate != sr).map(|l| l.folder.clone());
+    let reload = st.song.lock().unwrap_or_else(|e| e.into_inner()).as_ref().filter(|l| l.sample_rate != sr).map(|l| l.folder.clone());
     if let Some(folder) = reload {
         if let Ok(l) = load(&folder, sr, ch) {
-            *st.song.lock().unwrap() = Some(l);
+            *st.song.lock().unwrap_or_else(|e| e.into_inner()) = Some(l);
         }
     }
-    let settings = st.settings.lock().unwrap().clone();
+    let settings = st.settings.lock().unwrap_or_else(|e| e.into_inner()).clone();
     {
-        let g = st.song.lock().unwrap();
+        let g = st.song.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(l) = g.as_ref() {
             let _ = install(&st.core, &settings, l);
         }
     }
-    if let Some(i) = st.resume.lock().unwrap().take() {
+    if let Some(i) = st.resume.lock().unwrap_or_else(|e| e.into_inner()).take() {
         st.core.send(Command::Locate(i));
     }
-    st.next.lock().unwrap().queued = None;
-    *st.pad_key.lock().unwrap() = None; // load the pad again on the new stream
+    st.next.lock().unwrap_or_else(|e| e.into_inner()).queued = None;
+    *st.pad_key.lock().unwrap_or_else(|e| e.into_inner()) = None; // load the pad again on the new stream
     let _ = pad_update(st);
 }
 
 fn watch_midi(app: &AppHandle, st: &AppState, w: &midi_io::Watcher) {
-    let want = st.settings.lock().unwrap().midi.clone();
-    let connected = st.midi.lock().unwrap().is_some();
+    let want = st.settings.lock().unwrap_or_else(|e| e.into_inner()).midi.clone();
+    let connected = st.midi.lock().unwrap_or_else(|e| e.into_inner()).is_some();
     match recover::midi_step(want.as_deref(), connected, &w.names()) {
         recover::Step::Drop => {
-            *st.midi.lock().unwrap() = None;
-            *st.lights.lock().unwrap() = None;
+            *st.midi.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            *st.lights.lock().unwrap_or_else(|e| e.into_inner()) = None;
             st.core.midi_lost.store(want.is_some(), Ordering::Release);
             let _ = app.emit("connection", "midi-lost");
         }
         recover::Step::Open(Some(name)) => {
             if let Ok(p) = start_midi(&st.core, app, &name) {
-                *st.midi.lock().unwrap() = Some(p);
+                *st.midi.lock().unwrap_or_else(|e| e.into_inner()) = Some(p);
                 open_lights(st, Some(&name));
                 st.core.midi_lost.store(false, Ordering::Release);
                 let _ = app.emit("connection", "midi-back");
@@ -1123,15 +1149,9 @@ fn render_layers(file: &SongFile, folder: &Path, stems: &[StemAudio], song: &Son
                 return l.clone();
             }
             let from = a.saturating_sub(pad);
-            let parts: Vec<Option<StemAudio>> = std::thread::scope(|sc| {
-                let hs: Vec<_> = file
-                    .stems
-                    .iter()
-                    .zip(stems.iter())
-                    .map(|(st, audio)| {
-                        let keep = file.keeps_pitch(&st.name);
-                        let path = folder.join(&st.file);
-                        sc.spawn(move || -> Option<StemAudio> {
+            let jobs: Vec<(bool, PathBuf, &StemAudio)> = file.stems.iter().zip(stems.iter()).map(|(st, audio)| (file.keeps_pitch(&st.name), folder.join(&st.file), audio)).collect();
+            let parts: Vec<Option<StemAudio>> = in_waves(jobs, |(keep, path, audio)| {
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Option<StemAudio> {
                             if keep {
                                 return None;
                             }
@@ -1156,14 +1176,33 @@ fn render_layers(file: &SongFile, folder: &Path, stems: &[StemAudio], song: &Son
                                 render_cache::put(d, k, &out);
                             }
                             Some(out)
-                        })
-                    })
-                    .collect();
-                hs.into_iter().map(|h| h.join().unwrap_or(None)).collect()
+                }))
+                .unwrap_or(None)
             });
             rig_engine::KeyLayer { semis, start: a, stems: parts }
         })
         .collect()
+}
+
+/// A song is playing: background work (loading the next song, rendering) stays on two
+/// cores so it can never starve the audio. Kept up to date by the status poll.
+static LIVE: AtomicBool = AtomicBool::new(false);
+
+/// Runs `f` on every job, all at once when stopped, two at a time while a song plays.
+fn in_waves<J: Send, R: Send>(jobs: Vec<J>, f: impl Fn(J) -> R + Sync) -> Vec<R> {
+    let par = if LIVE.load(Ordering::Relaxed) { 2 } else { jobs.len().max(1) };
+    let mut out = Vec::with_capacity(jobs.len());
+    let mut it = jobs.into_iter().peekable();
+    while it.peek().is_some() {
+        let wave: Vec<J> = it.by_ref().take(par).collect();
+        let f = &f;
+        let done: Vec<R> = std::thread::scope(|s| {
+            let hs: Vec<_> = wave.into_iter().map(|j| s.spawn(move || f(j))).collect();
+            hs.into_iter().map(|h| h.join().unwrap_or_else(|p| std::panic::resume_unwind(p))).collect()
+        });
+        out.extend(done);
+    }
+    out
 }
 
 /// Where rendered stems are kept (see render_cache); set when the app starts.
@@ -1197,11 +1236,11 @@ fn warm_renders(app: AppHandle) {
         std::thread::sleep(Duration::from_secs(5));
         let Some(st) = app.try_state::<AppState>() else { continue };
         let Some(dir) = RENDERS.get() else { return };
-        let sr = match st.core.output.lock().unwrap().as_ref() {
+        let sr = match st.core.output.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
             Some(o) => o.info.sample_rate,
             None => continue,
         };
-        let setlist = st.settings.lock().unwrap().setlist.clone();
+        let setlist = st.settings.lock().unwrap_or_else(|e| e.into_inner()).setlist.clone();
         'songs: for folder in setlist {
             let Ok(file) = SongFile::scan(&folder, 2) else { continue };
             for s in &file.stems {
@@ -1229,17 +1268,9 @@ fn load(folder: &Path, sample_rate: u32, channels: usize) -> Result<Loaded, Stri
     // Key and tempo changes are rendered here, one thread per stem. Click and guide
     // are only time-stretched, never pitch-shifted.
     let length_factor = file.stretch();
-    let results: Vec<Result<StemAudio, String>> = std::thread::scope(|s| {
-        let hs: Vec<_> = file
-            .stems
-            .iter()
-            .map(|st| {
-                let p = folder.join(&st.file);
-                let semis = if file.keeps_pitch(&st.name) { 0.0 } else { file.transpose as f32 };
-                s.spawn(move || render_stem(&p, sample_rate, length_factor, semis))
-            })
-            .collect();
-        hs.into_iter().map(|h| h.join().unwrap_or_else(|_| Err("A stem failed to load.".into()))).collect()
+    let jobs: Vec<(PathBuf, f32)> = file.stems.iter().map(|st| (folder.join(&st.file), if file.keeps_pitch(&st.name) { 0.0 } else { file.transpose as f32 })).collect();
+    let results: Vec<Result<StemAudio, String>> = in_waves(jobs, |(p, semis)| {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| render_stem(&p, sample_rate, length_factor, semis))).unwrap_or_else(|_| Err("A stem failed to load.".into()))
     });
     let mut stems = results.into_iter().collect::<Result<Vec<_>, _>>()?;
     // Click and guide tracks come at very different levels from song to song: bring each
@@ -1367,34 +1398,38 @@ fn make_engine(settings: &Settings, l: &Loaded, ch: usize) -> Result<Engine, Str
 /// Keeps the next song loaded and queued on the audio thread, following the set and
 /// the current song's transition. Called on every status poll; cheap when nothing changed.
 fn sync_next(app: &AppHandle, state: &AppState) {
-    let jump = *state.jump_to.lock().unwrap();
+    let jump = *state.jump_to.lock().unwrap_or_else(|e| e.into_inner());
     let want = {
-        let s = state.settings.lock().unwrap();
+        let s = state.settings.lock().unwrap_or_else(|e| e.into_inner());
         match jump {
             Some(j) => s.setlist.get(j).cloned(),
             None => s.current.and_then(|c| s.setlist.get(c + 1)).cloned(),
         }
     };
     let cur = {
-        let g = state.song.lock().unwrap();
+        let g = state.song.lock().unwrap_or_else(|e| e.into_inner());
         g.as_ref().map(|l| (l.folder.clone(), l.file.transition, end_bar(l), l.sample_rate, l.file.stems.iter().enumerate().filter(|(_, s)| songfile::is_click(&s.name) || songfile::is_guide(&s.name)).map(|(i, _)| i).collect::<Vec<_>>()))
     };
     let Some((cur_folder, tr, bar, sr, cues)) = cur else { return };
     let cut_fade = {
-        let g = state.song.lock().unwrap();
-        let b = state.settings.lock().unwrap().blend;
+        let b = state.settings.lock().unwrap_or_else(|e| e.into_inner()).blend;
+        let g = state.song.lock().unwrap_or_else(|e| e.into_inner());
         g.as_ref().map_or(0, |l| blend_frames(b, l)).max((sr / 50) as u64)
     };
     let want = want.filter(|w| *w != cur_folder);
     // Load it in the background if it isn't loaded (or is loaded for another output rate).
     let start_load = {
-        let mut n = state.next.lock().unwrap();
+        let mut n = state.next.lock().unwrap_or_else(|e| e.into_inner());
         let have = n.loaded.as_ref().filter(|l| l.sample_rate == sr).map(|l| l.folder.clone());
         if have != want {
             n.loaded = None;
             n.queued = None; // forces an Unqueue below
             n.prepared = None;
             n.preparing = None;
+        }
+        // A song that failed is tried again once the set moves on to something else.
+        if n.failed.is_some() && n.failed != want {
+            n.failed = None;
         }
         if want.is_some() && n.loaded.is_none() && n.loading.is_none() && n.failed != want {
             n.loading = want.clone();
@@ -1404,28 +1439,44 @@ fn sync_next(app: &AppHandle, state: &AppState) {
         }
     };
     if let Some(folder) = start_load {
-        let ch = state.core.output.lock().unwrap().as_ref().map_or(2, |o| o.info.channels);
+        let ch = state.core.output.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(2, |o| o.info.channels);
         let app = app.clone();
         std::thread::spawn(move || {
             let r = load(&folder, sr, ch);
             let st = app.state::<AppState>();
-            let mut n = st.next.lock().unwrap();
+            let mut n = st.next.lock().unwrap_or_else(|e| e.into_inner());
             if n.loading.as_ref() == Some(&folder) {
                 n.loading = None;
                 match r {
                     Ok(l) => n.loaded = Some(l),
-                    Err(_) => n.failed = Some(folder),
+                    Err(e) => {
+                        // Say so (a segue into it would quietly become a stop), and drop a cut
+                        // to it that can't happen.
+                        let name = folder.file_name().and_then(|x| x.to_str()).unwrap_or("The next song").to_string();
+                        let _ = app.emit("audio-error", format!("{name} couldn't be loaded: {e}"));
+                        n.failed = Some(folder.clone());
+                        drop(n);
+                        let j = *st.jump_to.lock().unwrap_or_else(|e| e.into_inner());
+                        let cut = j.and_then(|i| st.settings.lock().unwrap_or_else(|e| e.into_inner()).setlist.get(i).cloned());
+                        if cut.as_ref() == Some(&folder) {
+                            let mut jj = st.jump_to.lock().unwrap_or_else(|e| e.into_inner());
+                            if *jj == j {
+                                *jj = None;
+                            }
+                        }
+                        return;
+                    }
                 }
             }
         });
     }
-    let settings = state.settings.lock().unwrap().clone();
+    let settings = state.settings.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let smooth = jump.is_some() || tr.mode == songfile::TransitionMode::Smooth;
     // A smooth transition is prepared in the background (stretching, the wash, the voice);
     // until it's ready a plain one is queued, so nothing is ever left without a next song.
     if smooth {
         let start = {
-            let n = state.next.lock().unwrap();
+            let n = state.next.lock().unwrap_or_else(|e| e.into_inner());
             n.loaded.as_ref().map(|l| {
                 let entry = entry_item(l, if jump.is_some() { None } else { tr.enter_at });
                 let psig = format!("{}|{}|{:?}|{:?}|{entry}|{}|{:?}", cur_folder.display(), l.folder.display(), jump, tr.leave_after, settings.announce, (settings.bus_list.iter().map(|b| b.muted).collect::<Vec<_>>(), &settings.band));
@@ -1435,8 +1486,8 @@ fn sync_next(app: &AppHandle, state: &AppState) {
         };
         if let Some((psig, entry, true)) = start {
             let built = {
-                let g = state.song.lock().unwrap();
-                let n = state.next.lock().unwrap();
+                let g = state.song.lock().unwrap_or_else(|e| e.into_inner());
+                let n = state.next.lock().unwrap_or_else(|e| e.into_inner());
                 match (g.as_ref(), n.loaded.as_ref()) {
                     (Some(c), Some(l)) => {
                         let exit = if jump.is_some() { None } else { exit_src(c) };
@@ -1450,13 +1501,13 @@ fn sync_next(app: &AppHandle, state: &AppState) {
                 }
             };
             if let Some((cs, exit, bpm, ns, title)) = built {
-                state.next.lock().unwrap().preparing = Some(psig.clone());
+                state.next.lock().unwrap_or_else(|e| e.into_inner()).preparing = Some(psig.clone());
                 let (app2, announce, cache) = (app.clone(), settings.announce, state.core.data_dir.join("voice"));
                 let fallback = settings.click_route.unwrap_or(Route::Pair(0));
                 std::thread::spawn(move || {
                     let p = prepare(psig.clone(), cs, exit, bpm, ns, entry, title, announce, fallback, sr, cache);
                     let st = app2.state::<AppState>();
-                    let mut n = st.next.lock().unwrap();
+                    let mut n = st.next.lock().unwrap_or_else(|e| e.into_inner());
                     if n.preparing.as_ref() == Some(&psig) {
                         n.preparing = None;
                         n.prepared = Some(p);
@@ -1466,7 +1517,7 @@ fn sync_next(app: &AppHandle, state: &AppState) {
         }
     }
     // Queue it for the handoff, or take it off the queue.
-    let mut n = state.next.lock().unwrap();
+    let mut n = state.next.lock().unwrap_or_else(|e| e.into_inner());
     let ready = smooth && n.prepared.is_some() && n.preparing.is_none();
     let sig = match (&n.loaded, tr.mode) {
         (Some(l), _) if ready => format!("smooth|{}|{}", l.folder.display(), n.prepared.as_ref().unwrap().sig),
@@ -1479,7 +1530,7 @@ fn sync_next(app: &AppHandle, state: &AppState) {
     if n.queued.as_deref() == Some(sig.as_str()) {
         return;
     }
-    let mut out = state.core.output.lock().unwrap();
+    let mut out = state.core.output.lock().unwrap_or_else(|e| e.into_inner());
     let Some(o) = out.as_mut() else { return };
     let cues = [cues.first().copied(), cues.get(1).copied()];
     // The current song's exit: ringing on and settling only for a smooth transition at its end.
@@ -1550,27 +1601,28 @@ fn take_segue(state: &AppState) -> bool {
         return false;
     }
     let next = {
-        let mut n = state.next.lock().unwrap();
+        let mut n = state.next.lock().unwrap_or_else(|e| e.into_inner());
         n.queued = None;
         n.loaded.take()
     };
     let Some(l) = next else { return false };
-    *state.jump_to.lock().unwrap() = None;
-    let settings = state.settings.lock().unwrap().clone();
-    let ch = state.core.output.lock().unwrap().as_ref().map_or(2, |o| o.info.channels);
+    flush_saves(state); // the last fader moves belong to the song that's ending
+    *state.jump_to.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    let settings = state.settings.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let ch = state.core.output.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(2, |o| o.info.channels);
     // The queued engine was set up when it was queued; bring its mixer up to date.
     for c in mix_commands(&settings, &l, ch) {
         state.core.send(c);
     }
     let idx = settings.setlist.iter().position(|p| *p == l.folder);
-    *state.song.lock().unwrap() = Some(l);
+    *state.song.lock().unwrap_or_else(|e| e.into_inner()) = Some(l);
     if idx.is_some() {
-        state.settings.lock().unwrap().current = idx;
+        state.settings.lock().unwrap_or_else(|e| e.into_inner()).current = idx;
         state.save_settings();
     }
     state.pad_auto.store(false, Ordering::Relaxed);
     state.pad_start.store(0, Ordering::Relaxed);
-    *state.pad_choice.lock().unwrap() = None;
+    *state.pad_choice.lock().unwrap_or_else(|e| e.into_inner()) = None;
     let _ = pad_update(state); // the pad follows the new song's key
     true
 }
@@ -1616,12 +1668,12 @@ fn pad_start_step(mode: PadStart, playing: bool, item: usize, intro_last: usize,
 
 /// Switches the pad on or off for the automatic pad features; false if it couldn't.
 fn pad_switch(state: &AppState, on: bool) -> bool {
-    if on && state.settings.lock().unwrap().pads_folder.is_none() {
+    if on && state.settings.lock().unwrap_or_else(|e| e.into_inner()).pads_folder.is_none() {
         return false;
     }
-    *state.pad_on.lock().unwrap() = on;
+    *state.pad_on.lock().unwrap_or_else(|e| e.into_inner()) = on;
     if pad_update(state).is_err() {
-        *state.pad_on.lock().unwrap() = false;
+        *state.pad_on.lock().unwrap_or_else(|e| e.into_inner()) = false;
         let _ = pad_update(state);
         return false;
     }
@@ -1634,12 +1686,12 @@ fn auto_pad(state: &AppState, snap: &Option<Snapshot>) -> bool {
     let Some(sn) = snap else { return false };
     // Play pressed after a manual switch: the carried pad moves to this song's key.
     if sn.playing && state.pad_hold.swap(false, Ordering::Relaxed) {
-        *state.pad_choice.lock().unwrap() = None;
+        *state.pad_choice.lock().unwrap_or_else(|e| e.into_inner()) = None;
         let _ = pad_update(state);
         return true;
     }
     let plan = {
-        let g = state.song.lock().unwrap();
+        let g = state.song.lock().unwrap_or_else(|e| e.into_inner());
         g.as_ref().map(|l| {
             let names: Vec<&str> = l.file.arrangement.iter().map(|b| b.section.as_str()).collect();
             (l.file.transition.pad_start, intro_last(&names))
@@ -1650,13 +1702,13 @@ fn auto_pad(state: &AppState, snap: &Option<Snapshot>) -> bool {
         let step = pad_start_step(mode, sn.playing && !sn.finished, sn.item, il, &mut stage);
         state.pad_start.store(stage, Ordering::Relaxed);
         if let Some(on) = step {
-            if on != *state.pad_on.lock().unwrap() && pad_switch(state, on) {
+            if on != *state.pad_on.lock().unwrap_or_else(|e| e.into_inner()) && pad_switch(state, on) {
                 return true;
             }
         }
     }
     let (want, last) = {
-        let g = state.song.lock().unwrap();
+        let g = state.song.lock().unwrap_or_else(|e| e.into_inner());
         match g.as_ref() {
             Some(l) => (l.file.transition.pad, sn.item + 1 >= l.arr.items.len()),
             None => (false, false),
@@ -1668,15 +1720,15 @@ fn auto_pad(state: &AppState, snap: &Option<Snapshot>) -> bool {
         }
         return false;
     }
-    if state.pad_auto.swap(true, Ordering::Relaxed) || *state.pad_on.lock().unwrap() {
+    if state.pad_auto.swap(true, Ordering::Relaxed) || *state.pad_on.lock().unwrap_or_else(|e| e.into_inner()) {
         return false;
     }
-    if state.settings.lock().unwrap().pads_folder.is_none() {
+    if state.settings.lock().unwrap_or_else(|e| e.into_inner()).pads_folder.is_none() {
         return false;
     }
-    *state.pad_on.lock().unwrap() = true;
+    *state.pad_on.lock().unwrap_or_else(|e| e.into_inner()) = true;
     if pad_update(state).is_err() {
-        *state.pad_on.lock().unwrap() = false;
+        *state.pad_on.lock().unwrap_or_else(|e| e.into_inner()) = false;
         let _ = pad_update(state);
         return false;
     }
@@ -1685,7 +1737,7 @@ fn auto_pad(state: &AppState, snap: &Option<Snapshot>) -> bool {
 
 /// Builds a fresh engine for the loaded song and hands it to the audio thread.
 fn install(core: &Core, settings: &Settings, l: &Loaded) -> Result<(), String> {
-    let mut out = core.output.lock().unwrap();
+    let mut out = core.output.lock().unwrap_or_else(|e| e.into_inner());
     let o = out.as_mut().ok_or("No audio output is open. Pick one at the top of the window.")?;
     if o.info.sample_rate != l.sample_rate {
         return Err("The audio output changed sample rate. Reload the song.".into());
@@ -1982,18 +2034,18 @@ struct PadsView {
 }
 
 fn view(state: &AppState) -> AppView {
-    let s = state.settings.lock().unwrap().clone();
-    let output = state.core.output.lock().unwrap().as_ref().map(|o| o.info.clone());
+    let s = state.settings.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let output = state.core.output.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|o| o.info.clone());
     let ch = output.as_ref().map_or(2, |o| o.channels);
     let (bindings, learning) = {
-        let map = state.core.map.lock().unwrap();
+        let map = state.core.map.lock().unwrap_or_else(|e| e.into_inner());
         (map.bindings.clone(), map.is_learning())
     };
     // Take each lock on its own line: a guard inside the struct literal below would
     // live until the end of the whole expression, and locking the same mutex twice
     // there deadlocks (that froze 0.4.0 on launch).
     let (song, song_key, stem_names, bus_mix) = {
-        let g = state.song.lock().unwrap();
+        let g = state.song.lock().unwrap_or_else(|e| e.into_inner());
         let names: Vec<String> = g.as_ref().map(|l| l.file.stems.iter().map(|st| st.name.clone()).collect()).unwrap_or_default();
         let mix = g.as_ref().map(|l| l.file.bus_mix.clone()).unwrap_or_default();
         let sv = g.as_ref().map(SongView::from);
@@ -2017,11 +2069,11 @@ fn view(state: &AppState) -> AppView {
     }
     buses.retain(|b| b.custom || !b.stems.is_empty());
     let all_buses: Vec<BusOut> = s.bus_list.iter().map(|b| BusOut { id: b.id.clone(), name: b.name.clone(), route: s.bus_route(&b.id) }).collect();
-    let midi = state.midi.lock().unwrap().as_ref().map(|m| m.name.clone());
-    let next_ready = state.next.lock().unwrap().loaded.is_some();
-    let pad_choice = *state.pad_choice.lock().unwrap();
+    let midi = state.midi.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|m| m.name.clone());
+    let next_ready = state.next.lock().unwrap_or_else(|e| e.into_inner()).loaded.is_some();
+    let pad_choice = *state.pad_choice.lock().unwrap_or_else(|e| e.into_inner());
     let free_click = FreeClickView { on: state.core.metro_on.load(Ordering::Acquire), bpm: s.free_click_bpm, beats_per_bar: s.free_click_bpb, div: s.free_click_div };
-    let pad_on = *state.pad_on.lock().unwrap();
+    let pad_on = *state.pad_on.lock().unwrap_or_else(|e| e.into_inner());
     AppView {
         outputs: audio::list_outputs(),
         output,
@@ -2053,12 +2105,12 @@ fn view(state: &AppState) -> AppView {
         blend: s.blend,
         announce: s.announce,
         band: s.band.clone(),
-        resumed: state.resumed.lock().unwrap().take(),
+        resumed: state.resumed.lock().unwrap_or_else(|e| e.into_inner()).take(),
         drum: {
-            let ds = *state.core.drum.lock().unwrap();
+            let ds = *state.core.drum.lock().unwrap_or_else(|e| e.into_inner());
             DrumView { running: ds.running, waiting: ds.waiting, level: ds.level, bpm: ds.bpm, has_kit: ds.has_kit, kit_ready: kit::ready(&state.core.data_dir), downloading: state.drum_loading.load(Ordering::Relaxed), over_song: s.drummer_over_song, settings: s.drum.clone() }
         },
-        jump_to: *state.jump_to.lock().unwrap(),
+        jump_to: *state.jump_to.lock().unwrap_or_else(|e| e.into_inner()),
         bindings,
         learning,
         buses,
@@ -2110,29 +2162,30 @@ struct Status {
 
 #[tauri::command]
 fn status(app: AppHandle, state: State<'_, AppState>) -> Status {
-    if let Some(o) = state.core.output.lock().unwrap().as_mut() {
+    if let Some(o) = state.core.output.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
         o.collect_garbage();
     }
     let song_changed = take_segue(&state);
     let snapshot = state.core.snapshot();
+    LIVE.store(snapshot.is_some_and(|x| x.playing), Ordering::Relaxed);
     {
-        let song = state.song.lock().unwrap().as_ref().map(|l| l.folder.clone());
+        let song = state.song.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|l| l.folder.clone());
         let (item, playing) = snapshot.map_or((0, false), |s| (s.item, s.playing));
         state.write_session(Session { song, item, playing, clean: false });
     }
     // The Drummer over a song: when it stops, the song's drums come back; when the song
     // stops under it, it carries on by itself with its own click.
     {
-        let ds = *state.core.drum.lock().unwrap();
+        let ds = *state.core.drum.lock().unwrap_or_else(|e| e.into_inner());
         let song_playing = snapshot.is_some_and(|x| x.playing);
-        let mut s = state.settings.lock().unwrap();
+        let mut s = state.settings.lock().unwrap_or_else(|e| e.into_inner());
         if s.drummer_over_song && (!ds.running && !ds.waiting || !song_playing) {
             s.drummer_over_song = false;
-            if let Some(l) = state.song.lock().unwrap().as_ref() {
+            if let Some(l) = state.song.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
                 push_mix(&state.core, &s, &l.file);
             }
             if ds.running && !song_playing {
-                let ch = state.core.output.lock().unwrap().as_ref().map_or(2, |o| o.info.channels);
+                let ch = state.core.output.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(2, |o| o.info.channels);
                 let r = s.click_route.unwrap_or_else(|| songfile::default_route("click", ch));
                 drum_send(&state.core, rig_engine::drummer::DrumCmd::Click(true, s.click_gain, r));
             }
@@ -2141,7 +2194,7 @@ fn status(app: AppHandle, state: State<'_, AppState>) -> Status {
     // A modulation: the pad follows the new key.
     {
         let semis = snapshot.filter(|x| x.playing).map_or(0, |x| x.semis);
-        if state.mod_semis.swap(semis, Ordering::Relaxed) != semis && *state.pad_on.lock().unwrap() {
+        if state.mod_semis.swap(semis, Ordering::Relaxed) != semis && *state.pad_on.lock().unwrap_or_else(|e| e.into_inner()) {
             let _ = pad_update(&state);
         }
     }
@@ -2154,9 +2207,9 @@ fn status(app: AppHandle, state: State<'_, AppState>) -> Status {
         if sn.playing {
             state.after_done.store(false, Ordering::Relaxed);
         } else if sn.finished && !song_changed && !state.after_done.swap(true, Ordering::Relaxed) {
-            let (after, mode) = state.song.lock().unwrap().as_ref().map_or((songfile::AfterSong::Stay, songfile::TransitionMode::Stop), |l| (l.file.transition.after, l.file.transition.mode));
+            let (after, mode) = state.song.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or((songfile::AfterSong::Stay, songfile::TransitionMode::Stop), |l| (l.file.transition.after, l.file.transition.mode));
             let (cur, len) = {
-                let s = state.settings.lock().unwrap();
+                let s = state.settings.lock().unwrap_or_else(|e| e.into_inner());
                 (s.current, s.setlist.len())
             };
             let target = match (after, mode) {
@@ -2170,23 +2223,23 @@ fn status(app: AppHandle, state: State<'_, AppState>) -> Status {
         }
     }
     // A cut to another song that hadn't happened yet is dropped when you stop.
-    if !snapshot.as_ref().is_some_and(|s| s.playing) && state.jump_to.lock().unwrap().take().is_some() {
+    if !snapshot.as_ref().is_some_and(|s| s.playing) && state.jump_to.lock().unwrap_or_else(|e| e.into_inner()).take().is_some() {
         sync_next(&app, &state);
     }
     // A master level moved from a controller: keep the saved setting in step (saved once
     // the fader has stopped moving).
     let mg = f32::from_bits(state.core.master.load(Ordering::Relaxed));
     let prev = f32::from_bits(state.master_seen.swap(mg.to_bits(), Ordering::Relaxed));
-    let saved = state.settings.lock().unwrap().master_gain;
+    let saved = state.settings.lock().unwrap_or_else(|e| e.into_inner()).master_gain;
     if mg != saved && mg == prev {
-        state.settings.lock().unwrap().master_gain = mg;
+        state.settings.lock().unwrap_or_else(|e| e.into_inner()).master_gain = mg;
         state.save_settings();
     }
     sync_next(&app, &state);
-    let learning = state.core.map.lock().unwrap().is_learning();
-    let n = state.song.lock().unwrap().as_ref().map_or(0, |l| l.file.stems.len()).min(audio::MASTER_SLOT);
+    let learning = state.core.map.lock().unwrap_or_else(|e| e.into_inner()).is_learning();
+    let n = state.song.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, |l| l.file.stems.len()).min(audio::MASTER_SLOT);
     let levels = {
-        let mut lv = state.core.levels.lock().unwrap();
+        let mut lv = state.core.levels.lock().unwrap_or_else(|e| e.into_inner());
         let v = (lv[..n].to_vec(), lv[audio::MASTER_SLOT]);
         lv.iter_mut().for_each(|x| *x = 0.0);
         v
@@ -2202,22 +2255,22 @@ fn status(app: AppHandle, state: State<'_, AppState>) -> Status {
         midi_lost: state.core.midi_lost.load(Ordering::Acquire),
         levels,
         master_level,
-        drum: *state.core.drum.lock().unwrap(),
+        drum: *state.core.drum.lock().unwrap_or_else(|e| e.into_inner()),
     }
 }
 
 async fn reload_current(state: &AppState) -> Result<(), String> {
-    let folder = state.song.lock().unwrap().as_ref().map(|l| l.folder.clone());
+    let folder = state.song.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|l| l.folder.clone());
     let Some(folder) = folder else { return Ok(()) };
     let (sr, ch) = {
-        let out = state.core.output.lock().unwrap();
+        let out = state.core.output.lock().unwrap_or_else(|e| e.into_inner());
         let o = out.as_ref().ok_or("No audio output is open.")?;
         (o.info.sample_rate, o.info.channels)
     };
     let loaded = tauri::async_runtime::spawn_blocking(move || load(&folder, sr, ch)).await.map_err(|e| e.to_string())??;
-    let settings = state.settings.lock().unwrap().clone();
+    let settings = state.settings.lock().unwrap_or_else(|e| e.into_inner()).clone();
     install(&state.core, &settings, &loaded)?;
-    *state.song.lock().unwrap() = Some(loaded);
+    *state.song.lock().unwrap_or_else(|e| e.into_inner()) = Some(loaded);
     Ok(())
 }
 
@@ -2228,13 +2281,13 @@ async fn choose_output(app: AppHandle, state: State<'_, AppState>, name: Option<
     }
     let info = open_output(&state.core, &app, name)?;
     {
-        let mut s = state.settings.lock().unwrap();
+        let mut s = state.settings.lock().unwrap_or_else(|e| e.into_inner());
         s.output = Some(info.name.clone());
         s.out_channels = info.channels;
         s.switch_device(&info.name);
     }
     state.save_settings();
-    *state.pad_key.lock().unwrap() = None; // the new output starts without a pad
+    *state.pad_key.lock().unwrap_or_else(|e| e.into_inner()) = None; // the new output starts without a pad
     reload_current(&state).await?;
     drum_kit_install(&app);
     let _ = pad_update(&state);
@@ -2243,19 +2296,19 @@ async fn choose_output(app: AppHandle, state: State<'_, AppState>, name: Option<
 
 #[tauri::command]
 fn choose_midi(app: AppHandle, state: State<'_, AppState>, name: Option<String>) -> Result<AppView, String> {
-    *state.midi.lock().unwrap() = None;
+    *state.midi.lock().unwrap_or_else(|e| e.into_inner()) = None;
     if let Some(n) = &name {
         let port = start_midi(&state.core, &app, n)?;
-        *state.midi.lock().unwrap() = Some(port);
+        *state.midi.lock().unwrap_or_else(|e| e.into_inner()) = Some(port);
         // A MIDImix or APC mini with nothing assigned yet gets its ready-made layout.
-        let fresh = state.core.map.lock().unwrap().bindings.is_empty();
+        let fresh = state.core.map.lock().unwrap_or_else(|e| e.into_inner()).bindings.is_empty();
         if let (true, Some(l)) = (fresh, layout_for(n)) {
-            state.core.map.lock().unwrap().bindings = l;
+            state.core.map.lock().unwrap_or_else(|e| e.into_inner()).bindings = l;
             state.core.save_map();
         }
     }
     open_lights(&state, name.as_deref());
-    state.settings.lock().unwrap().midi = name;
+    state.settings.lock().unwrap_or_else(|e| e.into_inner()).midi = name;
     state.save_settings();
     Ok(view(&state))
 }
@@ -2264,7 +2317,7 @@ fn choose_midi(app: AppHandle, state: State<'_, AppState>, name: Option<String>)
 async fn add_songs(app: AppHandle, state: State<'_, AppState>) -> Result<AppView, String> {
     let picked = app.dialog().file().set_title("Choose song folders (one folder of stems per song)").blocking_pick_folders();
     if let Some(folders) = picked {
-        let mut s = state.settings.lock().unwrap();
+        let mut s = state.settings.lock().unwrap_or_else(|e| e.into_inner());
         for f in folders {
             if let Ok(p) = f.into_path() {
                 if !s.setlist.contains(&p) {
@@ -2280,7 +2333,7 @@ async fn add_songs(app: AppHandle, state: State<'_, AppState>) -> Result<AppView
 #[tauri::command]
 fn remove_song(state: State<'_, AppState>, index: usize) -> Result<AppView, String> {
     {
-        let mut s = state.settings.lock().unwrap();
+        let mut s = state.settings.lock().unwrap_or_else(|e| e.into_inner());
         if index >= s.setlist.len() {
             return Err("That song isn't in the set.".into());
         }
@@ -2289,7 +2342,7 @@ fn remove_song(state: State<'_, AppState>, index: usize) -> Result<AppView, Stri
                 return Err("Stop playback before removing the current song.".into());
             }
             s.current = None;
-            *state.song.lock().unwrap() = None;
+            *state.song.lock().unwrap_or_else(|e| e.into_inner()) = None;
         } else if let Some(c) = s.current.filter(|&c| c > index) {
             s.current = Some(c - 1);
         }
@@ -2302,7 +2355,7 @@ fn remove_song(state: State<'_, AppState>, index: usize) -> Result<AppView, Stri
 #[tauri::command]
 fn move_song(state: State<'_, AppState>, index: usize, delta: i32) -> Result<AppView, String> {
     {
-        let mut s = state.settings.lock().unwrap();
+        let mut s = state.settings.lock().unwrap_or_else(|e| e.into_inner());
         let j = index as i64 + delta as i64;
         if index >= s.setlist.len() || j < 0 || j as usize >= s.setlist.len() {
             drop(s);
@@ -2321,21 +2374,22 @@ async fn select_song(state: State<'_, AppState>, index: usize) -> Result<AppView
     if state.core.playing() {
         return Err("Stop playback to change songs.".into());
     }
-    let folder = state.settings.lock().unwrap().setlist.get(index).cloned().ok_or("That song isn't in the set.")?;
+    flush_saves(&state);
+    let folder = state.settings.lock().unwrap_or_else(|e| e.into_inner()).setlist.get(index).cloned().ok_or("That song isn't in the set.")?;
     // The song that's loaded: back to its top, nothing to load.
-    let here = state.song.lock().unwrap().as_ref().is_some_and(|l| l.folder == folder) && state.settings.lock().unwrap().current == Some(index);
+    let here = state.song.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|l| l.folder == folder) && state.settings.lock().unwrap_or_else(|e| e.into_inner()).current == Some(index);
     if here {
         state.core.send(Command::Locate(0));
         return Ok(view(&state));
     }
     let (sr, ch) = {
-        let out = state.core.output.lock().unwrap();
+        let out = state.core.output.lock().unwrap_or_else(|e| e.into_inner());
         let o = out.as_ref().ok_or("No audio output is open. Pick one at the top of the window.")?;
         (o.info.sample_rate, o.info.channels)
     };
     // The next song is usually loaded already.
     let ready = {
-        let mut n = state.next.lock().unwrap();
+        let mut n = state.next.lock().unwrap_or_else(|e| e.into_inner());
         let hit = n.loaded.as_ref().is_some_and(|l| l.folder == folder && l.sample_rate == sr);
         if hit {
             n.queued = None;
@@ -2348,32 +2402,36 @@ async fn select_song(state: State<'_, AppState>, index: usize) -> Result<AppView
         Some(l) => l,
         None => tauri::async_runtime::spawn_blocking(move || load(&folder, sr, ch)).await.map_err(|e| e.to_string())??,
     };
-    let settings = state.settings.lock().unwrap().clone();
+    let settings = state.settings.lock().unwrap_or_else(|e| e.into_inner()).clone();
     install(&state.core, &settings, &loaded)?;
     if !SongFile::path(&loaded.folder).exists() {
         let _ = loaded.file.save(&loaded.folder);
     }
     // Back after a crash: the song comes back at the block it was playing (stopped).
-    let back = state.recovered.lock().unwrap().take();
+    // (kept until the song it belongs to loads, whatever is picked first)
+    let back = {
+        let mut r = state.recovered.lock().unwrap_or_else(|e| e.into_inner());
+        if r.as_ref().is_some_and(|(f, _)| *f == loaded.folder) { r.take() } else { None }
+    };
     match back {
         Some((f, item)) if f == loaded.folder && item < loaded.arr.items.len() => {
             state.core.send(Command::Locate(item));
             let section = loaded.arr.items.get(item).and_then(|it| loaded.song.sections.get(it.section)).map(|s| s.name.clone()).unwrap_or_default();
-            *state.resumed.lock().unwrap() = Some(format!("The app closed while {} was playing. It's back at {section}: press play to carry on.", loaded.file.name));
+            *state.resumed.lock().unwrap_or_else(|e| e.into_inner()) = Some(format!("The app closed while {} was playing. It's back at {section}: press play to carry on.", loaded.file.name));
         }
         _ => {}
     }
-    *state.song.lock().unwrap() = Some(loaded);
-    state.settings.lock().unwrap().current = Some(index);
+    *state.song.lock().unwrap_or_else(|e| e.into_inner()) = Some(loaded);
+    state.settings.lock().unwrap_or_else(|e| e.into_inner()).current = Some(index);
     state.save_settings();
     // A pad that's playing stays as it is when you switch songs by hand: it moves to the
     // new song's key when you press play (or you turn it off).
-    if *state.pad_on.lock().unwrap() {
-        let sounding = *state.pad_key.lock().unwrap();
-        *state.pad_choice.lock().unwrap() = sounding;
+    if *state.pad_on.lock().unwrap_or_else(|e| e.into_inner()) {
+        let sounding = *state.pad_key.lock().unwrap_or_else(|e| e.into_inner());
+        *state.pad_choice.lock().unwrap_or_else(|e| e.into_inner()) = sounding;
         state.pad_hold.store(sounding.is_some(), Ordering::Relaxed);
     } else {
-        *state.pad_choice.lock().unwrap() = None;
+        *state.pad_choice.lock().unwrap_or_else(|e| e.into_inner()) = None;
         state.pad_hold.store(false, Ordering::Relaxed);
     }
     let _ = pad_update(&state);
@@ -2446,12 +2504,12 @@ fn set_bus_level(s: &mut Settings, song: Option<&mut Loaded>, bus: &str, gain: O
 #[tauri::command]
 fn song_mix(state: State<'_, AppState>, action: String) -> Result<AppView, String> {
     {
-        let mut song = state.song.lock().unwrap();
+        let mut s = state.settings.lock().unwrap_or_else(|e| e.into_inner()); // settings, then song (see cmd)
+        let mut song = state.song.lock().unwrap_or_else(|e| e.into_inner());
         let l = song.as_mut().ok_or("Load a song first.")?;
         match action.as_str() {
             "reset" => l.file.bus_mix.clear(),
             "default" => {
-                let mut s = state.settings.lock().unwrap();
                 for (id, lv) in &l.file.bus_mix {
                     if let Some(b) = s.bus_mut(id) {
                         b.gain = lv.gain;
@@ -2462,7 +2520,6 @@ fn song_mix(state: State<'_, AppState>, action: String) -> Result<AppView, Strin
             _ => return Err("Unknown mix action.".into()),
         }
         l.file.save(&l.folder)?;
-        let s = state.settings.lock().unwrap().clone();
         push_mix(&state.core, &s, &l.file);
     }
     state.save_settings();
@@ -2472,7 +2529,7 @@ fn song_mix(state: State<'_, AppState>, action: String) -> Result<AppView, Strin
 /// "Fade out now": the tracks and guide fade over `bars` of the song's bars; the click
 /// keeps going until you stop (like MultiTracks Playback).
 fn fade_out(state: &AppState, bars: f64) {
-    let frames = state.song.lock().unwrap().as_ref().map(|l| (bars.max(0.25) * l.song.frames_per_bar()).round() as u64);
+    let frames = state.song.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|l| (bars.max(0.25) * l.song.frames_per_bar()).round() as u64);
     if let Some(f) = frames {
         state.core.send(Command::FadeTracks(f));
     }
@@ -2484,8 +2541,10 @@ fn cmd(state: State<'_, AppState>, c: UiCmd) -> Result<(), String> {
     let mut save_song = false;
     let mut save_settings = false;
     {
-        let mut song = state.song.lock().unwrap();
-        let mut s = state.settings.lock().unwrap();
+        // Lock order everywhere: settings, then song (the other way round can deadlock with
+        // the status poll or the controller).
+        let mut s = state.settings.lock().unwrap_or_else(|e| e.into_inner());
+        let mut song = state.song.lock().unwrap_or_else(|e| e.into_inner());
         match c {
             UiCmd::PlayStop => {
                 core.send(if core.playing() { Command::Stop } else { Command::Play });
@@ -2632,14 +2691,43 @@ fn cmd(state: State<'_, AppState>, c: UiCmd) -> Result<(), String> {
                         m.route = st.route;
                     }
                 }
-                l.file.save(&l.folder)?;
+                // Saved once the fader settles (a controller fader sends ~100 moves a second).
+                state.save_song_due.store(true, Ordering::Release);
             }
         }
     }
     if save_settings {
-        state.save_settings();
+        state.save_settings_due.store(true, Ordering::Release);
     }
     Ok(())
+}
+
+/// Saves what changed, off the controller and screen threads, at most a few times a second.
+fn saver(app: AppHandle) {
+    loop {
+        std::thread::sleep(Duration::from_millis(400));
+        let Some(st) = app.try_state::<AppState>() else { continue };
+        flush_saves(&st);
+    }
+}
+
+fn flush_saves(st: &AppState) {
+    // Free what the audio thread has finished with, even if the screen isn't polling
+    // (a hidden window can be slowed down by macOS).
+    if let Some(o) = st.core.output.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        o.collect_garbage();
+    }
+    if st.save_settings_due.swap(false, Ordering::AcqRel) {
+        st.save_settings();
+    }
+    if st.save_song_due.swap(false, Ordering::AcqRel) {
+        let f = st.song.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|l| (l.folder.clone(), l.file.clone()));
+        if let Some((folder, file)) = f {
+            if let Err(e) = file.save(&folder) {
+                eprintln!("{e}");
+            }
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -2660,7 +2748,8 @@ fn edit_song(state: &AppState, f: impl FnOnce(&mut SongFile)) -> Result<AppView,
         return Err("Stop playback before editing the song.".into());
     }
     {
-        let mut song = state.song.lock().unwrap();
+        let settings = state.settings.lock().unwrap_or_else(|e| e.into_inner()).clone(); // settings, then song
+        let mut song = state.song.lock().unwrap_or_else(|e| e.into_inner());
         let l = song.as_mut().ok_or("Load a song first.")?;
         let mut file = l.file.clone();
         f(&mut file);
@@ -2669,7 +2758,6 @@ fn edit_song(state: &AppState, f: impl FnOnce(&mut SongFile)) -> Result<AppView,
         l.file = file;
         l.song = s;
         l.arr = a;
-        let settings = state.settings.lock().unwrap().clone();
         install(&state.core, &settings, l)?;
         l.file.save(&l.folder)?;
     }
@@ -2739,7 +2827,7 @@ fn set_api_key(state: State<'_, AppState>, key: String) -> Result<AppView, Strin
 async fn ask_arrangement(state: State<'_, AppState>, request: String, blocks: Vec<assistant::BlockIn>) -> Result<assistant::Proposal, String> {
     let key = read_key(&state.core).ok_or("Add your Anthropic API key in Setup → Arrangement assistant to type changes in plain words. A plain list (I, V1, C1 x2, B) works without it.")?;
     let sections: Vec<(String, f64)> = {
-        let g = state.song.lock().unwrap();
+        let g = state.song.lock().unwrap_or_else(|e| e.into_inner());
         let l = g.as_ref().ok_or("Load a song first.")?;
         let bar = l.song.frames_per_bar();
         l.song.sections.iter().filter(|s| s.len() as f64 > bar * 0.05).map(|s| (s.name.clone(), s.len() as f64 / bar)).collect()
@@ -2754,12 +2842,12 @@ async fn ask_arrangement(state: State<'_, AppState>, request: String, blocks: Ve
 /// while playing; the ending changes the arrangement, so it needs playback stopped.
 #[tauri::command]
 fn set_transition(state: State<'_, AppState>, transition: Transition, ending: Option<Ending>) -> Result<AppView, String> {
-    let same_ending = state.song.lock().unwrap().as_ref().ok_or("Load a song first.")?.file.ending == ending;
+    let same_ending = state.song.lock().unwrap_or_else(|e| e.into_inner()).as_ref().ok_or("Load a song first.")?.file.ending == ending;
     let mut t = transition;
     t.bars = t.bars.clamp(0.25, 64.0);
     if same_ending {
         {
-            let mut g = state.song.lock().unwrap();
+            let mut g = state.song.lock().unwrap_or_else(|e| e.into_inner());
             let l = g.as_mut().ok_or("Load a song first.")?;
             if let (Some(i), false) = (t.leave_after, l.file.arrangement.is_empty()) {
                 t.leave_after = Some(i.min(l.file.arrangement.len() - 1));
@@ -2786,7 +2874,7 @@ fn set_transition(state: State<'_, AppState>, transition: Transition, ending: Op
 async fn set_arrangement(state: State<'_, AppState>, blocks: Vec<Block>, keep: Option<usize>) -> Result<AppView, String> {
     // A modulation needs the song in the new key: render what isn't there yet (stopped only).
     let todo = {
-        let song = state.song.lock().unwrap();
+        let song = state.song.lock().unwrap_or_else(|e| e.into_inner());
         let l = song.as_ref().ok_or("Load a song first.")?;
         let mut file = l.file.clone();
         file.arrangement = blocks.clone();
@@ -2799,7 +2887,7 @@ async fn set_arrangement(state: State<'_, AppState>, blocks: Vec<Block>, keep: O
             return Err("Stop playback to change a section's key (the new key is rendered first).".into());
         }
         let layers = tauri::async_runtime::spawn_blocking(move || render_layers(&file, &folder, &stems, &s, &arr, sr, &have)).await.map_err(|e| e.to_string())?;
-        if let Some(l) = state.song.lock().unwrap().as_mut() {
+        if let Some(l) = state.song.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
             l.layers = layers;
         }
     }
@@ -2807,13 +2895,13 @@ async fn set_arrangement(state: State<'_, AppState>, blocks: Vec<Block>, keep: O
         return edit_song(&state, |f| f.arrangement = blocks);
     }
     {
-        let mut song = state.song.lock().unwrap();
+        let mut song = state.song.lock().unwrap_or_else(|e| e.into_inner());
         let l = song.as_mut().ok_or("Load a song first.")?;
         let mut file = l.file.clone();
         file.arrangement = blocks;
         let (_, arr) = file.build(l.sample_rate, l.length)?;
         let keep = keep.or_else(|| state.core.snapshot().map(|s| s.item)).unwrap_or(0).min(arr.items.len() - 1);
-        let sent = state.core.output.lock().unwrap().as_mut().map_or(false, |o| o.send(ToAudio::Arrange(Box::new(arr.clone()), keep)));
+        let sent = state.core.output.lock().unwrap_or_else(|e| e.into_inner()).as_mut().map_or(false, |o| o.send(ToAudio::Arrange(Box::new(arr.clone()), keep)));
         if !sent {
             return Err("The audio thread is busy. Try again.".into());
         }
@@ -2867,7 +2955,7 @@ async fn handle_drop(app: &AppHandle, paths: Vec<PathBuf>) -> DropResult {
     let (dirs, files): (Vec<PathBuf>, Vec<PathBuf>) = paths.into_iter().partition(|p| p.is_dir());
     let audio: Vec<PathBuf> = files.iter().filter(|p| decode::is_audio(p)).cloned().collect();
     {
-        let mut s = state.settings.lock().unwrap();
+        let mut s = state.settings.lock().unwrap_or_else(|e| e.into_inner());
         for d in dirs {
             if songfile::find_stems(&d).is_ok() && !s.setlist.contains(&d) {
                 s.setlist.push(d);
@@ -2888,7 +2976,7 @@ async fn handle_drop(app: &AppHandle, paths: Vec<PathBuf>) -> DropResult {
         r.message = Some("Stop playback before adding tracks.".into());
         return r;
     }
-    let target = state.song.lock().unwrap().as_ref().map(|l| (l.folder.clone(), l.file.stems.first().map(|s| s.file.clone())));
+    let target = state.song.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|l| (l.folder.clone(), l.file.stems.first().map(|s| s.file.clone())));
     let Some((folder, first)) = target else {
         r.message = Some("Load a song first, then drop audio files on it to add them as tracks.".into());
         return r;
@@ -2922,7 +3010,7 @@ enum BusEdit {
 #[tauri::command]
 fn bus_edit(state: State<'_, AppState>, edit: BusEdit) -> Result<AppView, String> {
     {
-        let mut s = state.settings.lock().unwrap();
+        let mut s = state.settings.lock().unwrap_or_else(|e| e.into_inner());
         s.ensure_buses();
         match edit {
             BusEdit::Create { name } => {
@@ -2968,8 +3056,8 @@ fn bus_edit(state: State<'_, AppState>, edit: BusEdit) -> Result<AppView, String
         }
     }
     // Settings and the song are locked one after the other, never together.
-    let s = state.settings.lock().unwrap().clone();
-    if let Some(l) = state.song.lock().unwrap().as_ref() {
+    let s = state.settings.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    if let Some(l) = state.song.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
         push_mix(&state.core, &s, &l.file);
     }
     state.save_settings();
@@ -2984,14 +3072,14 @@ async fn choose_pads_folder(app: AppHandle, state: State<'_, AppState>) -> Resul
             return Err("No pad files found there. Each file's name needs its key in it, like \"A Pad.wav\" or \"Pad - Bb.m4a\".".into());
         }
         {
-            let mut s = state.settings.lock().unwrap();
+            let mut s = state.settings.lock().unwrap_or_else(|e| e.into_inner());
             if !s.pad_sounds.iter().any(|x| x.folder == p) {
                 s.pad_sounds.push(PadSound { name: pad_sound_name(&p), folder: p.clone() });
             }
             s.pads_folder = Some(p);
         }
         state.save_settings();
-        *state.pad_key.lock().unwrap() = None;
+        *state.pad_key.lock().unwrap_or_else(|e| e.into_inner()) = None;
         let _ = pad_update(&state);
     }
     Ok(view(&state))
@@ -3000,9 +3088,9 @@ async fn choose_pads_folder(app: AppHandle, state: State<'_, AppState>) -> Resul
 /// Switches to another pad sound (Pads tab). A playing pad crossfades to the new sound.
 #[tauri::command]
 fn pad_sound(state: State<'_, AppState>, index: usize, remove: Option<bool>) -> Result<AppView, String> {
-    let before = state.settings.lock().unwrap().pads_folder.clone();
+    let before = state.settings.lock().unwrap_or_else(|e| e.into_inner()).pads_folder.clone();
     {
-        let mut s = state.settings.lock().unwrap();
+        let mut s = state.settings.lock().unwrap_or_else(|e| e.into_inner());
         let snd = s.pad_sounds.get(index).cloned().ok_or("That pad sound isn't there any more.")?;
         if remove == Some(true) {
             s.pad_sounds.remove(index);
@@ -3017,11 +3105,11 @@ fn pad_sound(state: State<'_, AppState>, index: usize, remove: Option<bool>) -> 
         }
     }
     state.save_settings();
-    if state.settings.lock().unwrap().pads_folder != before {
-        *state.pad_key.lock().unwrap() = None; // reload in the new sound
+    if state.settings.lock().unwrap_or_else(|e| e.into_inner()).pads_folder != before {
+        *state.pad_key.lock().unwrap_or_else(|e| e.into_inner()) = None; // reload in the new sound
         if pad_update(&state).is_err() {
             // no sound left (or its files moved): the pad fades out rather than carry on
-            *state.pad_on.lock().unwrap() = false;
+            *state.pad_on.lock().unwrap_or_else(|e| e.into_inner()) = false;
             let _ = pad_update(&state);
         }
     }
@@ -3031,11 +3119,11 @@ fn pad_sound(state: State<'_, AppState>, index: usize, remove: Option<bool>) -> 
 #[tauri::command]
 fn pad_set(state: State<'_, AppState>, on: bool) -> Result<AppView, String> {
     if !on && state.pad_hold.swap(false, Ordering::Relaxed) {
-        *state.pad_choice.lock().unwrap() = None;
+        *state.pad_choice.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
-    *state.pad_on.lock().unwrap() = on;
+    *state.pad_on.lock().unwrap_or_else(|e| e.into_inner()) = on;
     if let Err(e) = pad_update(&state) {
-        *state.pad_on.lock().unwrap() = false;
+        *state.pad_on.lock().unwrap_or_else(|e| e.into_inner()) = false;
         let _ = pad_update(&state);
         return Err(e);
     }
@@ -3049,11 +3137,11 @@ fn pad_key(state: State<'_, AppState>, key: Option<String>) -> Result<AppView, S
         Some(k) => Some(pads::pitch_class(k).ok_or(format!("\"{k}\" isn't a key."))?),
         None => None,
     };
-    *state.pad_choice.lock().unwrap() = pc;
+    *state.pad_choice.lock().unwrap_or_else(|e| e.into_inner()) = pc;
     state.pad_hold.store(false, Ordering::Relaxed);
-    *state.pad_on.lock().unwrap() = true;
+    *state.pad_on.lock().unwrap_or_else(|e| e.into_inner()) = true;
     if let Err(e) = pad_update(&state) {
-        *state.pad_on.lock().unwrap() = false;
+        *state.pad_on.lock().unwrap_or_else(|e| e.into_inner()) = false;
         let _ = pad_update(&state);
         return Err(e);
     }
@@ -3070,7 +3158,7 @@ fn free_click(state: State<'_, AppState>, on: bool, bpm: f64, beats_per_bar: u32
         return Err("A song is playing; its own click is on. Stop the song to run the free click.".into());
     }
     let (gain, route) = {
-        let mut s = state.settings.lock().unwrap();
+        let mut s = state.settings.lock().unwrap_or_else(|e| e.into_inner());
         s.free_click_bpm = bpm;
         s.free_click_bpb = bpb;
         if let Some(d) = div {
@@ -3078,10 +3166,10 @@ fn free_click(state: State<'_, AppState>, on: bool, bpm: f64, beats_per_bar: u32
         }
         (s.click_gain, s.click_route)
     };
-    let div = state.settings.lock().unwrap().free_click_div;
+    let div = state.settings.lock().unwrap_or_else(|e| e.into_inner()).free_click_div;
     state.save_settings();
     {
-        let mut out = state.core.output.lock().unwrap();
+        let mut out = state.core.output.lock().unwrap_or_else(|e| e.into_inner());
         let o = out.as_mut().ok_or("No audio output is open.")?;
         let route = route.unwrap_or(songfile::default_route("click", o.info.channels));
         if !o.send(ToAudio::Metro { on, bpm, beats_per_bar: bpb, gain, route, div }) {
@@ -3095,7 +3183,7 @@ fn free_click(state: State<'_, AppState>, on: bool, bpm: f64, beats_per_bar: u32
 #[tauri::command]
 fn pad_mix(state: State<'_, AppState>, level: Option<f32>, route: Option<Route>) -> Result<(), String> {
     {
-        let mut s = state.settings.lock().unwrap();
+        let mut s = state.settings.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(l) = level {
             s.pad_level = l.clamp(0.0, 1.5);
         }
@@ -3103,9 +3191,9 @@ fn pad_mix(state: State<'_, AppState>, level: Option<f32>, route: Option<Route>)
             s.pad_route = Some(r);
         }
     }
-    state.save_settings();
-    let s = state.settings.lock().unwrap().clone();
-    if let Some(o) = state.core.output.lock().unwrap().as_mut() {
+    state.save_settings_due.store(true, Ordering::Release);
+    let s = state.settings.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    if let Some(o) = state.core.output.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
         o.send(ToAudio::PadLevel(pads::level_gain(s.pad_level)));
         o.send(ToAudio::PadRoute(s.pad_route.unwrap_or(Route::Pair(0))));
     }
@@ -3132,7 +3220,7 @@ async fn create_click_song(app: AppHandle, state: State<'_, AppState>, spec: cli
     })
     .await
     .map_err(|e| e.to_string())??;
-    let mut s = state.settings.lock().unwrap();
+    let mut s = state.settings.lock().unwrap_or_else(|e| e.into_inner());
     s.setlist.push(folder);
     let i = s.setlist.len() - 1;
     drop(s);
@@ -3147,21 +3235,21 @@ async fn set_key_tempo(app: AppHandle, state: State<'_, AppState>, transpose: i3
         return Err("Stop playback before changing the key or tempo.".into());
     }
     let (folder, sr, ch) = {
-        let mut song = state.song.lock().unwrap();
+        let mut song = state.song.lock().unwrap_or_else(|e| e.into_inner());
         let l = song.as_mut().ok_or("Load a song first.")?;
         let mut f = l.file.clone();
         f.transpose = transpose.clamp(-12, 12);
         f.target_bpm = bpm.filter(|b| (b - f.bpm).abs() > 0.004).map(|b| b.clamp(f.bpm * 0.5, f.bpm * 2.0));
         f.save(&l.folder)?;
-        let out = state.core.output.lock().unwrap();
+        let out = state.core.output.lock().unwrap_or_else(|e| e.into_inner());
         let o = out.as_ref().ok_or("No audio output is open.")?;
         (l.folder.clone(), o.info.sample_rate, o.info.channels)
     };
     let _ = app.emit("analysis", AnalysisProgress { stage: "Changing key and tempo".into(), progress: 0.4 });
     let loaded = tauri::async_runtime::spawn_blocking(move || load(&folder, sr, ch)).await.map_err(|e| e.to_string())??;
-    let settings = state.settings.lock().unwrap().clone();
+    let settings = state.settings.lock().unwrap_or_else(|e| e.into_inner()).clone();
     install(&state.core, &settings, &loaded)?;
-    *state.song.lock().unwrap() = Some(loaded);
+    *state.song.lock().unwrap_or_else(|e| e.into_inner()) = Some(loaded);
     let _ = pad_update(&state);
     Ok(view(&state))
 }
@@ -3175,14 +3263,14 @@ fn cut_to_song(app: AppHandle, state: State<'_, AppState>, index: usize) -> Resu
         return Err("Nothing is playing: pick the song to load it.".into());
     }
     let (len, cur) = {
-        let s = state.settings.lock().unwrap();
+        let s = state.settings.lock().unwrap_or_else(|e| e.into_inner());
         (s.setlist.len(), s.current)
     };
     if index >= len {
         return Err("That song isn't in the set.".into());
     }
     {
-        let mut j = state.jump_to.lock().unwrap();
+        let mut j = state.jump_to.lock().unwrap_or_else(|e| e.into_inner());
         *j = if *j == Some(index) || cur == Some(index) { None } else { Some(index) };
     }
     sync_next(&app, &state);
@@ -3196,7 +3284,7 @@ async fn set_keep_pitch(app: AppHandle, state: State<'_, AppState>, stem: String
         return Err("Stop playback before changing this.".into());
     }
     let (folder, sr, ch, rerender) = {
-        let mut song = state.song.lock().unwrap();
+        let mut song = state.song.lock().unwrap_or_else(|e| e.into_inner());
         let l = song.as_mut().ok_or("Load a song first.")?;
         let f = &mut l.file;
         f.keep_pitch.retain(|n| n != &stem);
@@ -3205,16 +3293,16 @@ async fn set_keep_pitch(app: AppHandle, state: State<'_, AppState>, stem: String
             if keep { f.keep_pitch.push(stem.clone()) } else { f.follow_key.push(stem.clone()) }
         }
         f.save(&l.folder)?;
-        let out = state.core.output.lock().unwrap();
+        let out = state.core.output.lock().unwrap_or_else(|e| e.into_inner());
         let o = out.as_ref().ok_or("No audio output is open.")?;
         (l.folder.clone(), o.info.sample_rate, o.info.channels, f.transpose != 0)
     };
     if rerender {
         let _ = app.emit("analysis", AnalysisProgress { stage: "Changing key".into(), progress: 0.4 });
         let loaded = tauri::async_runtime::spawn_blocking(move || load(&folder, sr, ch)).await.map_err(|e| e.to_string())??;
-        let settings = state.settings.lock().unwrap().clone();
+        let settings = state.settings.lock().unwrap_or_else(|e| e.into_inner()).clone();
         install(&state.core, &settings, &loaded)?;
-        *state.song.lock().unwrap() = Some(loaded);
+        *state.song.lock().unwrap_or_else(|e| e.into_inner()) = Some(loaded);
     }
     Ok(view(&state))
 }
@@ -3227,7 +3315,7 @@ struct PeaksView {
 
 #[tauri::command]
 fn song_peaks(state: State<'_, AppState>) -> Option<PeaksView> {
-    state.song.lock().unwrap().as_ref().map(|l| PeaksView { per_sec: PEAKS_PER_SEC, stems: l.peaks.clone() })
+    state.song.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|l| PeaksView { per_sec: PEAKS_PER_SEC, stems: l.peaks.clone() })
 }
 
 #[derive(Serialize, Clone)]
@@ -3253,7 +3341,7 @@ async fn analyze_song(app: AppHandle, state: State<'_, AppState>) -> Result<Anal
     }
     // Read the original recordings from disk, not the key/tempo-changed copies.
     let (click_path, guide_path, sr, bpb, bpm, known_bpm, meter) = {
-        let song = state.song.lock().unwrap();
+        let song = state.song.lock().unwrap_or_else(|e| e.into_inner());
         let l = song.as_ref().ok_or("Load a song first.")?;
         let known_bpm = songfile::parse_folder_name(&songfile::song_title(&l.folder)).2;
         let find = |f: fn(&str) -> bool| l.file.stems.iter().find(|s| f(&s.name)).map(|s| l.folder.join(&s.file));
@@ -3326,9 +3414,9 @@ async fn analyze_song(app: AppHandle, state: State<'_, AppState>) -> Result<Anal
 /// Check the set: the rig, the routing and every song, before the service.
 #[tauri::command]
 async fn check_set(state: State<'_, AppState>) -> Result<Vec<preflight::Check>, String> {
-    let s = state.settings.lock().unwrap().clone();
-    let open = state.core.output.lock().unwrap().as_ref().map(|o| (o.info.name.clone(), o.info.channels));
-    let midi_connected = state.midi.lock().unwrap().is_some() && !state.core.midi_lost.load(Ordering::Relaxed);
+    let s = state.settings.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let open = state.core.output.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|o| (o.info.name.clone(), o.info.channels));
+    let midi_connected = state.midi.lock().unwrap_or_else(|e| e.into_inner()).is_some() && !state.core.midi_lost.load(Ordering::Relaxed);
     let master = f32::from_bits(state.core.master.load(Ordering::Relaxed));
     let setlist = s.setlist.clone();
     let checks = tauri::async_runtime::spawn_blocking(move || {
@@ -3372,9 +3460,9 @@ fn set_band(app: AppHandle, state: State<'_, AppState>, parts: Vec<String>) -> R
 
 fn apply_band(app: &AppHandle, state: &AppState, parts: Vec<String>) {
     {
-        let mut s = state.settings.lock().unwrap();
+        let mut s = state.settings.lock().unwrap_or_else(|e| e.into_inner());
         s.band = songfile::BAND_PARTS.iter().filter(|p| parts.iter().any(|x| x == *p)).map(|p| p.to_string()).collect();
-        let g = state.song.lock().unwrap();
+        let g = state.song.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(l) = g.as_ref() {
             push_mix(&state.core, &s, &l.file);
         }
@@ -3386,7 +3474,7 @@ fn apply_band(app: &AppHandle, state: &AppState, parts: Vec<String>) {
 /* ---------------- the Drummer ---------------- */
 
 fn drum_send(core: &Core, c: rig_engine::drummer::DrumCmd) {
-    if let Some(o) = core.output.lock().unwrap().as_mut() {
+    if let Some(o) = core.output.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
         o.send(ToAudio::Drum(c));
     }
 }
@@ -3400,13 +3488,13 @@ fn drum_kit_install(app: &AppHandle) {
         if !kit::ready(&st.core.data_dir) {
             return;
         }
-        let Some(sr) = st.core.output.lock().unwrap().as_ref().map(|o| o.info.sample_rate) else { return };
-        let have = st.drum_kit.lock().unwrap().as_ref().filter(|(r, _)| *r == sr).map(|(_, k)| k.clone());
+        let Some(sr) = st.core.output.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|o| o.info.sample_rate) else { return };
+        let have = st.drum_kit.lock().unwrap_or_else(|e| e.into_inner()).as_ref().filter(|(r, _)| *r == sr).map(|(_, k)| k.clone());
         let k = match have {
             Some(k) => k,
             None => match kit::load(&kit::folder(&st.core.data_dir), sr) {
                 Ok(k) => {
-                    *st.drum_kit.lock().unwrap() = Some((sr, k.clone()));
+                    *st.drum_kit.lock().unwrap_or_else(|e| e.into_inner()) = Some((sr, k.clone()));
                     k
                 }
                 Err(e) => {
@@ -3415,7 +3503,7 @@ fn drum_kit_install(app: &AppHandle) {
                 }
             },
         };
-        if let Some(o) = st.core.output.lock().unwrap().as_mut() {
+        if let Some(o) = st.core.output.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
             o.send(ToAudio::DrumKit(Box::new(k)));
         }
         drum_configure(&st);
@@ -3426,7 +3514,7 @@ fn drum_kit_install(app: &AppHandle) {
 /// Level and output (front of house: wherever the drums bus goes).
 fn drum_configure(st: &AppState) {
     use rig_engine::drummer::DrumCmd;
-    let s = st.settings.lock().unwrap().clone();
+    let s = st.settings.lock().unwrap_or_else(|e| e.into_inner()).clone();
     drum_send(&st.core, DrumCmd::Gain(s.drum.gain));
     drum_send(&st.core, DrumCmd::Route(s.bus_route("drums")));
 }
@@ -3459,7 +3547,7 @@ enum DrumCue {
 /// Does what was asked; a message for the screen when it can't.
 fn drum_do(app: &AppHandle, st: &AppState, a: DrumUi) -> Result<(), String> {
     use rig_engine::drummer::{Cue, DrumCmd};
-    let ds = *st.core.drum.lock().unwrap();
+    let ds = *st.core.drum.lock().unwrap_or_else(|e| e.into_inner());
     let song_playing = st.core.playing();
     let mut save = true;
     match a {
@@ -3474,28 +3562,28 @@ fn drum_do(app: &AppHandle, st: &AppState, a: DrumUi) -> Result<(), String> {
                     return Err(if st.drum_loading.load(Ordering::Relaxed) { "The drum kit is still downloading.".into() } else { "Download the drum kit first (Live → Drummer).".into() });
                 }
                 drum_configure(st);
-                let s = st.settings.lock().unwrap().clone();
+                let s = st.settings.lock().unwrap_or_else(|e| e.into_inner()).clone();
                 drum_send(&st.core, DrumCmd::Intensity(s.drum.intensity));
                 drum_send(&st.core, DrumCmd::HalfTime(s.drum.half));
                 // The free click and the Drummer's click would double up.
                 if st.core.metro_on.load(Ordering::Acquire) {
                     let _ = free_click(app.state::<AppState>(), false, s.free_click_bpm, s.free_click_bpb, None);
                 }
-                let song_meter = st.song.lock().unwrap().as_ref().map(|l| (l.file.beats_per_bar, l.file.meter_den == 8 && l.file.beats_per_bar % 3 == 0));
+                let song_meter = st.song.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|l| (l.file.beats_per_bar, l.file.meter_den == 8 && l.file.beats_per_bar % 3 == 0));
                 match (song_playing, song_meter) {
                     (true, Some((beats, compound))) => {
                         // Over the song: in on its next bar, at its tempo; its click stays, its drums go quiet.
                         drum_send(&st.core, DrumCmd::Meter(beats, compound));
                         drum_send(&st.core, DrumCmd::Click(false, 0.0, Route::Pair(0)));
                         drum_send(&st.core, DrumCmd::StartSynced);
-                        let mut s2 = st.settings.lock().unwrap();
+                        let mut s2 = st.settings.lock().unwrap_or_else(|e| e.into_inner());
                         s2.drummer_over_song = true;
-                        if let Some(l) = st.song.lock().unwrap().as_ref() {
+                        if let Some(l) = st.song.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
                             push_mix(&st.core, &s2, &l.file);
                         }
                     }
                     _ => {
-                        let ch = st.core.output.lock().unwrap().as_ref().map_or(2, |o| o.info.channels);
+                        let ch = st.core.output.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(2, |o| o.info.channels);
                         drum_send(&st.core, DrumCmd::Tempo(s.drum.bpm));
                         drum_send(&st.core, DrumCmd::Meter(s.drum.beats, s.drum.compound));
                         drum_send(&st.core, DrumCmd::Click(true, s.click_gain, s.click_route.unwrap_or_else(|| songfile::default_route("click", ch))));
@@ -3520,26 +3608,26 @@ fn drum_do(app: &AppHandle, st: &AppState, a: DrumUi) -> Result<(), String> {
         }
         DrumUi::Level { level } => {
             let x = if level == 0 { 0.0 } else { (level.min(5) as f32 - 0.5) / 5.0 };
-            st.settings.lock().unwrap().drum.intensity = x;
+            st.settings.lock().unwrap_or_else(|e| e.into_inner()).drum.intensity = x;
             drum_send(&st.core, DrumCmd::Intensity(x));
         }
         DrumUi::Intensity { x } => {
             let x = x.clamp(0.0, 1.0);
-            st.settings.lock().unwrap().drum.intensity = x;
+            st.settings.lock().unwrap_or_else(|e| e.into_inner()).drum.intensity = x;
             drum_send(&st.core, DrumCmd::Intensity(x));
         }
         DrumUi::Tempo { bpm } => {
-            if st.settings.lock().unwrap().drummer_over_song {
+            if st.settings.lock().unwrap_or_else(|e| e.into_inner()).drummer_over_song {
                 return Err("The Drummer follows the song's tempo while the song plays.".into());
             }
             let bpm = bpm.clamp(40.0, 220.0);
-            st.settings.lock().unwrap().drum.bpm = bpm;
+            st.settings.lock().unwrap_or_else(|e| e.into_inner()).drum.bpm = bpm;
             drum_send(&st.core, DrumCmd::Tempo(bpm));
         }
         DrumUi::Tap => {
             let now = st.core.now_ms();
             let bpm = {
-                let mut t = st.drum_taps.lock().unwrap();
+                let mut t = st.drum_taps.lock().unwrap_or_else(|e| e.into_inner());
                 t.retain(|x| now.saturating_sub(*x) < 2500);
                 t.push(now);
                 (t.len() >= 3).then(|| 60_000.0 / ((t[t.len() - 1] - t[0]) as f64 / (t.len() - 1) as f64))
@@ -3547,34 +3635,34 @@ fn drum_do(app: &AppHandle, st: &AppState, a: DrumUi) -> Result<(), String> {
             save = false;
             if let Some(b) = bpm {
                 // In 6/8 you tap the big beat (three eighths); the Drummer counts eighths.
-                let b = if st.settings.lock().unwrap().drum.compound { b * 3.0 } else { b };
+                let b = if st.settings.lock().unwrap_or_else(|e| e.into_inner()).drum.compound { b * 3.0 } else { b };
                 return drum_do(app, st, DrumUi::Tempo { bpm: (b * 2.0).round() / 2.0 });
             }
         }
         DrumUi::Faster => {
-            if st.settings.lock().unwrap().drummer_over_song {
+            if st.settings.lock().unwrap_or_else(|e| e.into_inner()).drummer_over_song {
                 return Err("The Drummer follows the song's tempo while the song plays.".into());
             }
             let to = (ds.bpm.max(40.0) + 8.0).min(220.0);
-            st.settings.lock().unwrap().drum.bpm = to;
+            st.settings.lock().unwrap_or_else(|e| e.into_inner()).drum.bpm = to;
             drum_send(&st.core, DrumCmd::GlideTo(to, 4));
         }
         DrumUi::Half { on } => {
-            st.settings.lock().unwrap().drum.half = on;
+            st.settings.lock().unwrap_or_else(|e| e.into_inner()).drum.half = on;
             drum_send(&st.core, DrumCmd::HalfTime(on));
         }
         DrumUi::Meter { compound } => {
             {
-                let mut s = st.settings.lock().unwrap();
+                let mut s = st.settings.lock().unwrap_or_else(|e| e.into_inner());
                 s.drum.compound = compound;
                 s.drum.beats = if compound { 6 } else { 4 };
             }
-            if !st.settings.lock().unwrap().drummer_over_song {
+            if !st.settings.lock().unwrap_or_else(|e| e.into_inner()).drummer_over_song {
                 drum_send(&st.core, DrumCmd::Meter(if compound { 6 } else { 4 }, compound));
             }
         }
         DrumUi::Gain { gain } => {
-            st.settings.lock().unwrap().drum.gain = gain.clamp(0.0, MAX_GAIN);
+            st.settings.lock().unwrap_or_else(|e| e.into_inner()).drum.gain = gain.clamp(0.0, MAX_GAIN);
             drum_configure(st);
         }
     }
@@ -3629,16 +3717,16 @@ fn layout_for(name: &str) -> Option<Vec<Binding>> {
 
 /// Opens the APC's lights (or closes them for any other controller).
 fn open_lights(state: &AppState, name: Option<&str>) {
-    *state.lights.lock().unwrap() = name.filter(|n| is_apc(n)).and_then(midi_io::open_out).map(|c| (c, None));
+    *state.lights.lock().unwrap_or_else(|e| e.into_inner()) = name.filter(|n| is_apc(n)).and_then(midi_io::open_out).map(|c| (c, None));
 }
 
 /// Sends the APC's lights that changed since the last time.
 fn update_lights(state: &AppState) {
-    let mut g = state.lights.lock().unwrap();
+    let mut g = state.lights.lock().unwrap_or_else(|e| e.into_inner());
     let Some((conn, shown)) = g.as_mut() else { return };
     let snap = state.core.snapshot();
-    let s = state.settings.lock().unwrap();
-    let song = state.song.lock().unwrap();
+    let s = state.settings.lock().unwrap_or_else(|e| e.into_inner());
+    let song = state.song.lock().unwrap_or_else(|e| e.into_inner());
     let blocks: Vec<String> = song.as_ref().map(|l| l.arr.items.iter().map(|it| l.song.sections.get(it.section).map(|x| x.name.clone()).unwrap_or_default()).collect()).unwrap_or_default();
     let mut band = [false; 6];
     for (i, p) in songfile::BAND_PARTS.iter().enumerate() {
@@ -3651,19 +3739,19 @@ fn update_lights(state: &AppState) {
     let l = apc::Lights {
         songs: s.setlist.len(),
         current: s.current,
-        cut_to: *state.jump_to.lock().unwrap(),
+        cut_to: *state.jump_to.lock().unwrap_or_else(|e| e.into_inner()),
         blocks: &blocks,
         block: song.as_ref().and(snap.map(|x| x.item)),
         pending: snap.and_then(|x| x.pending),
         playing: snap.is_some_and(|x| x.playing),
         vamp: snap.is_some_and(|x| x.vamp),
         fading: snap.is_some_and(|x| x.tracks_out),
-        pad: *state.pad_on.lock().unwrap(),
+        pad: *state.pad_on.lock().unwrap_or_else(|e| e.into_inner()),
         free_click: state.core.metro_on.load(Ordering::Acquire),
         band,
         bus_muted,
         drum: {
-            let ds = *state.core.drum.lock().unwrap();
+            let ds = *state.core.drum.lock().unwrap_or_else(|e| e.into_inner());
             (ds.running, ds.waiting, ds.level, s.drum.half)
         },
     };
@@ -3686,27 +3774,27 @@ fn is_midimix(name: &str) -> bool {
 /// Replaces every assignment with the MIDImix's ready-made layout.
 #[tauri::command]
 fn midi_preset(state: State<'_, AppState>) -> AppView {
-    let name = state.settings.lock().unwrap().midi.clone().unwrap_or_default();
-    state.core.map.lock().unwrap().bindings = layout_for(&name).unwrap_or_else(midi::midimix);
-    state.core.pickup.lock().unwrap().clear();
+    let name = state.settings.lock().unwrap_or_else(|e| e.into_inner()).midi.clone().unwrap_or_default();
+    state.core.map.lock().unwrap_or_else(|e| e.into_inner()).bindings = layout_for(&name).unwrap_or_else(midi::midimix);
+    state.core.pickup.lock().unwrap_or_else(|e| e.into_inner()).clear();
     state.core.save_map();
     view(&state)
 }
 
 #[tauri::command]
 fn midi_learn(state: State<'_, AppState>, tap: Action, hold: Option<Action>) {
-    state.core.map.lock().unwrap().learn(tap, hold);
+    state.core.map.lock().unwrap_or_else(|e| e.into_inner()).learn(tap, hold);
 }
 
 #[tauri::command]
 fn midi_cancel(state: State<'_, AppState>) {
-    state.core.map.lock().unwrap().cancel_learn();
+    state.core.map.lock().unwrap_or_else(|e| e.into_inner()).cancel_learn();
 }
 
 #[tauri::command]
 fn midi_unbind(state: State<'_, AppState>, index: usize) -> AppView {
     {
-        let mut m = state.core.map.lock().unwrap();
+        let mut m = state.core.map.lock().unwrap_or_else(|e| e.into_inner());
         if index < m.bindings.len() {
             m.bindings.remove(index);
         }
@@ -3763,7 +3851,7 @@ async fn install_update(app: AppHandle, state: State<'_, AppState>) -> Result<()
     )
     .await
     .map_err(|e| format!("The update didn't install: {e}"))?;
-    *state.core.output.lock().unwrap() = None; // close the audio device cleanly
+    *state.core.output.lock().unwrap_or_else(|e| e.into_inner()) = None; // close the audio device cleanly
     mark_clean(&app);
     app.restart();
 }
@@ -3837,10 +3925,12 @@ fn main() {
                 let h = handle.clone();
                 std::thread::Builder::new().name("midi-hold".into()).spawn(move || loop {
                     std::thread::sleep(Duration::from_millis(10));
-                    let ev = core.map.lock().unwrap().tick(core.now_ms());
-                    if let Some(ev) = ev {
-                        dispatch(&core, &h, ev);
-                    }
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        let ev = core.map.lock().unwrap_or_else(|e| e.into_inner()).tick(core.now_ms());
+                        if let Some(ev) = ev {
+                            dispatch(&core, &h, ev);
+                        }
+                    }));
                 })?;
             }
             app.manage(AppState {
@@ -3868,12 +3958,14 @@ fn main() {
                 drum_loading: AtomicBool::new(false),
                 drum_taps: Mutex::new(vec![]),
                 mod_semis: std::sync::atomic::AtomicI32::new(0),
+                save_song_due: AtomicBool::new(false),
+                save_settings_due: AtomicBool::new(false),
             });
             drum_kit_install(app.handle());
             {
                 let st = app.state::<AppState>();
-                let n = st.settings.lock().unwrap().midi.clone();
-                if st.midi.lock().unwrap().is_some() {
+                let n = st.settings.lock().unwrap_or_else(|e| e.into_inner()).midi.clone();
+                if st.midi.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
                     open_lights(&st, n.as_deref());
                 }
             }
@@ -3882,6 +3974,8 @@ fn main() {
                 std::thread::Builder::new().name("reconnect".into()).spawn(move || watch(h))?;
                 let h = app.handle().clone();
                 std::thread::Builder::new().name("renders".into()).spawn(move || warm_renders(h))?;
+                let h = app.handle().clone();
+                std::thread::Builder::new().name("saver".into()).spawn(move || saver(h))?;
             }
             Ok(())
         })
@@ -3938,7 +4032,8 @@ fn main() {
 /// The app is quitting normally: nothing to pick back up next time.
 fn mark_clean(app: &AppHandle) {
     if let Some(st) = app.try_state::<AppState>() {
-        let mut s = st.session.lock().unwrap().clone();
+        flush_saves(&st);
+        let mut s = st.session.lock().unwrap_or_else(|e| e.into_inner()).clone();
         s.clean = true;
         s.playing = false;
         write_json(&st.core.config_dir.join("session.json"), &s);
@@ -4096,6 +4191,8 @@ mod tests {
             drum_loading: AtomicBool::new(false),
             drum_taps: Mutex::new(vec![]),
             mod_semis: std::sync::atomic::AtomicI32::new(0),
+            save_song_due: AtomicBool::new(false),
+            save_settings_due: AtomicBool::new(false),
         }
     }
 
@@ -4302,7 +4399,7 @@ mod tests {
 
         // the app state works with this song loaded (no deadlock, pads report the key)
         let state = Arc::new(state());
-        *state.song.lock().unwrap() = Some(t);
+        *state.song.lock().unwrap_or_else(|e| e.into_inner()) = Some(t);
         let s2 = state.clone();
         let v = finishes(move || view(&s2));
         assert_eq!(v.pads.song_key.as_deref(), Some("B"));
@@ -4540,21 +4637,21 @@ mod tests {
         let (b, _) = clicksong::create(&root, &spec("Second"), &voice).unwrap();
         let st = Arc::new(state());
         {
-            let mut s = st.settings.lock().unwrap();
+            let mut s = st.settings.lock().unwrap_or_else(|e| e.into_inner());
             s.setlist = vec![a.clone(), b.clone()];
             s.current = Some(0);
         }
-        *st.song.lock().unwrap() = Some(load(&a, 48_000, 2).unwrap());
-        st.next.lock().unwrap().loaded = Some(load(&b, 48_000, 2).unwrap());
-        *st.jump_to.lock().unwrap() = Some(1); // as if cut to mid-song
+        *st.song.lock().unwrap_or_else(|e| e.into_inner()) = Some(load(&a, 48_000, 2).unwrap());
+        st.next.lock().unwrap_or_else(|e| e.into_inner()).loaded = Some(load(&b, 48_000, 2).unwrap());
+        *st.jump_to.lock().unwrap_or_else(|e| e.into_inner()) = Some(1); // as if cut to mid-song
         assert!(!take_segue(&st), "nothing happened yet");
         st.core.segues.fetch_add(1, Ordering::Release); // the audio thread handed over
         let s2 = st.clone();
         assert!(finishes(move || take_segue(&s2)));
-        assert_eq!(st.song.lock().unwrap().as_ref().unwrap().folder, b);
-        assert_eq!(st.settings.lock().unwrap().current, Some(1));
-        assert!(st.next.lock().unwrap().loaded.is_none());
-        assert!(st.jump_to.lock().unwrap().is_none(), "the cut is done");
+        assert_eq!(st.song.lock().unwrap_or_else(|e| e.into_inner()).as_ref().unwrap().folder, b);
+        assert_eq!(st.settings.lock().unwrap_or_else(|e| e.into_inner()).current, Some(1));
+        assert!(st.next.lock().unwrap_or_else(|e| e.into_inner()).loaded.is_none());
+        assert!(st.jump_to.lock().unwrap_or_else(|e| e.into_inner()).is_none(), "the cut is done");
         assert!(!take_segue(&st), "applied once");
         let s3 = st.clone();
         let v = finishes(move || view(&s3));
@@ -4567,7 +4664,7 @@ mod tests {
         let st = Arc::new(state());
         // with and without a song, pad on and off
         for on in [false, true] {
-            *st.pad_on.lock().unwrap() = on;
+            *st.pad_on.lock().unwrap_or_else(|e| e.into_inner()) = on;
             let s2 = st.clone();
             let v = finishes(move || view(&s2));
             assert!(v.song.is_none());
@@ -4580,7 +4677,7 @@ mod tests {
         let mut f = SongFile { name: "S".into(), bpm: 120.0, beats_per_bar: 4, key: "A".into(), markers: vec![songfile::Marker { name: "Top".into(), bar: 1 }], ..Default::default() };
         f.stems = vec![];
         let (song, arr) = f.build(48_000, 48_000 * 10).unwrap();
-        *st.song.lock().unwrap() = Some(Loaded { folder, file: f, song, arr, stems: vec![], sample_rate: 48_000, length: 48_000 * 10, peaks: vec![], layers: vec![] });
+        *st.song.lock().unwrap_or_else(|e| e.into_inner()) = Some(Loaded { folder, file: f, song, arr, stems: vec![], sample_rate: 48_000, length: 48_000 * 10, peaks: vec![], layers: vec![] });
         let s4 = st.clone();
         let v = finishes(move || view(&s4));
         assert_eq!(v.pads.song_key.as_deref(), Some("A"));

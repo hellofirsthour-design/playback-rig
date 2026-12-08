@@ -279,6 +279,44 @@ pub fn band_part(name: &str) -> Option<&'static str> {
     }
 }
 
+/// One writer at a time for the app's own files (settings, songs, the session).
+static WRITES: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Writes a file so that a crash, power cut or full disk mid-write can never leave it empty
+/// or half-written: the text goes to a temporary file first, the last good version is kept
+/// as `<name>.bak`, then the new file takes its place in one step.
+pub fn safe_write(path: &Path, text: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    let _one = WRITES.lock().unwrap_or_else(|e| e.into_inner());
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
+    let tmp = path.with_file_name(format!(".{name}.tmp"));
+    let res = (|| {
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(text.as_bytes())?;
+        f.sync_all()?;
+        if path.exists() {
+            let _ = std::fs::copy(path, backup_path(path));
+        }
+        std::fs::rename(&tmp, path)
+    })();
+    if res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    res
+}
+
+pub fn backup_path(path: &Path) -> std::path::PathBuf {
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
+    path.with_file_name(format!("{name}.bak"))
+}
+
+/// Reads a file written by `safe_write`, falling back to its backup if the file is missing
+/// its text or damaged (`ok` says whether the text is usable).
+pub fn read_with_backup(path: &Path, ok: impl Fn(&str) -> bool) -> Option<String> {
+    let main = std::fs::read_to_string(path).ok().filter(|t| ok(t));
+    main.or_else(|| std::fs::read_to_string(backup_path(path)).ok().filter(|t| ok(t)))
+}
+
 /// Track-list order: category, then name with numbers in number order (EG 2 before EG 10).
 pub fn stem_sort_key(name: &str) -> (u8, Vec<(String, u64)>) {
     let mut parts = vec![];
@@ -437,7 +475,11 @@ impl SongFile {
         let files = find_stems(folder)?;
         let title = song_title(folder);
         let (name, key, folder_bpm) = parse_folder_name(&title);
-        let existing = std::fs::read_to_string(Self::path(folder)).ok();
+        let existing = match read_with_backup(&Self::path(folder), |t| serde_json::from_str::<SongFile>(t).is_ok()) {
+            Some(t) => Some(t),
+            // Damaged with no good backup: report it rather than silently starting over.
+            None => std::fs::read_to_string(Self::path(folder)).ok(),
+        };
         let mut sf = match existing {
             Some(text) => serde_json::from_str::<SongFile>(&text).map_err(|e| format!("{FILE_NAME} is damaged: {e}"))?,
             None => SongFile {
@@ -709,7 +751,7 @@ impl SongFile {
 
     pub fn save(&self, folder: &Path) -> Result<(), String> {
         let text = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
-        std::fs::write(Self::path(folder), text).map_err(|e| format!("Couldn't save {FILE_NAME}: {e}"))
+        safe_write(&Self::path(folder), &text).map_err(|e| format!("Couldn't save {FILE_NAME}: {e}"))
     }
 
     /// Each arrangement block's note, in the same order as the blocks `build` makes.
@@ -823,6 +865,22 @@ impl SongFile {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_half_written_file_falls_back_to_the_last_good_one() {
+        let dir = std::env::temp_dir().join(format!("rig-safe-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("settings.json");
+        safe_write(&p, "{\"a\": 1}").unwrap();
+        safe_write(&p, "{\"a\": 2}").unwrap();
+        let ok = |t: &str| serde_json::from_str::<serde_json::Value>(t).is_ok();
+        assert_eq!(read_with_backup(&p, ok).unwrap(), "{\"a\": 2}");
+        std::fs::write(&p, "{\"a\": ").unwrap(); // a crash mid-write (old-style write)
+        assert_eq!(read_with_backup(&p, ok).unwrap(), "{\"a\": 1}", "the backup is the version before");
+        std::fs::write(&p, "").unwrap();
+        assert!(read_with_backup(&p, ok).is_some(), "an emptied file falls back too");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn band_parts_cover_only_what_a_player_plays() {

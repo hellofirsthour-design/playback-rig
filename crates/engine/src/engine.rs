@@ -333,6 +333,10 @@ impl Engine {
         std::mem::swap(&mut self.arr, new);
         self.item = keep.min(self.arr.items.len() - 1);
         self.pending = None;
+        // A medley exit or a tempo-glide entry made for the old arrangement doesn't apply to
+        // the new one (an exit past the end would read past the arrangement).
+        self.end_after = self.end_after.filter(|e| *e < self.arr.items.len());
+        self.pre_on = false;
         if Some(self.arr.items[self.item].section) != old_section {
             self.fpos = 0;
             if self.playing {
@@ -584,7 +588,7 @@ impl Engine {
     /// The song's last block from `item` on: the medley exit if it's still ahead, else the end.
     fn last_item(&self, item: usize) -> usize {
         match self.end_after {
-            Some(e) if item <= e => e,
+            Some(e) if item <= e => e.min(self.arr.items.len() - 1),
             _ => self.arr.items.len() - 1,
         }
     }
@@ -1849,6 +1853,20 @@ mod tests {
             ("Loop", Rhythm), ("Bass", Rhythm), ("Synth Bass", Rhythm), ("AG", Rhythm), ("Keys 1", Sustain), ("Pad", Sustain), ("EG 2", Sustain), ("Strings", Sustain), ("Organ", Sustain), ("FX", Sustain), ("Piano", Sustain)] {
             assert_eq!(stem_role(n), r, "{n}");
         }
+    }
+
+    #[test]
+    fn a_shorter_arrangement_mid_song_forgets_a_medley_exit_past_its_end() {
+        // Leave after block 3 (C), then the arrangement is edited down to A, B while playing:
+        // the exit can't point past the end (that read past the arrangement and crashed).
+        let mut e = rig(Some(&["A", "B", "C"]));
+        e.handle(Command::SetEndAfter(Some(2)));
+        e.handle(Command::Play);
+        let _ = run(&mut e, 1000);
+        let mut short = Arrangement::from_names(e.song(), &["A", "B"]).unwrap();
+        e.swap_arrangement(&mut short, 0);
+        assert!(e.frames_left().is_some_and(|f| f > 0 && f <= 16000));
+        let _ = run(&mut e, 20000);
     }
 
     #[test]

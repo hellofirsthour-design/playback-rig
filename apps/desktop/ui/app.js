@@ -280,6 +280,8 @@
   try { page = localStorage.getItem('rig.page') === 'live' ? 'live' : 'edit'; } catch (e) { /* storage off */ }
   function setPage(pg) {
     page = pg;
+    if (pg === 'live') sel = null; // the Edit page's selected clip can't be changed from Live
+    if (document.activeElement && document.activeElement.closest && document.activeElement.closest('input,select,textarea')) document.activeElement.blur();
     try { localStorage.setItem('rig.page', pg); } catch (e) { /* storage off */ }
     document.body.classList.toggle('live-mode', pg === 'live');
     $('#live').hidden = pg !== 'live';
@@ -316,7 +318,13 @@
       li.append(el('span', 'snm', s.name + (i + 1 < V.setlist.length ? arrow : '')));
       if (s.key) li.append(el('span', 'skey', s.key));
       if (V.jump_to === i) li.classList.add('cut');
-      li.onclick = () => { if (playing()) { cutTo(i); return; } selectSong(i); };
+      if (armedCut === i) { li.classList.add('arm'); li.append(el('span', 'armtxt', 'tap again to cut')); }
+      li.onclick = () => {
+        if (!playing()) { selectSong(i); return; }
+        // Mid-song a cut takes two taps (or a cut already waiting is cancelled with one).
+        if (V.jump_to === i || armedCut === i) { armedCut = null; clearTimeout(armT); cutTo(i); return; }
+        armedCut = i; clearTimeout(armT); armT = setTimeout(() => { armedCut = null; render(); }, 3000); render();
+      };
       set.append(li);
     });
     renderBand();
@@ -827,6 +835,7 @@
     const quiet = V.song ? V.song.stems.filter(t => t.part && band.includes(t.part)).map(t => t.name) : [];
     if (band.length) box.append(el('div', 'bnote', quiet.length ? `Quiet in this song: ${quiet.join(', ')}` : 'Nothing to quiet in this song'));
   }
+  let armedCut = null, armT = 0;
   // Cut to another song while one plays: it comes in on the next bar, blended (Setup → Blend).
   function cutTo(i) {
     if (!V || !V.setlist[i] || i === V.current && V.jump_to == null) return;
@@ -1040,7 +1049,7 @@
     }
     drag.ghost.style.left = e.clientX - drag.dx + 'px'; drag.ghost.style.top = e.clientY - drag.dy + 'px';
     const rr = $('#rail').getBoundingClientRect();
-    const inside = e.clientY > rr.top - 30 && e.clientY < rr.bottom + 30;
+    const inside = e.clientY > rr.top - 90 && e.clientY < rr.bottom + 90; // a block has to be pulled well clear to remove it
     document.querySelectorAll('#rail .drop').forEach(x => x.remove());
     drag.out = drag.kind === 'block' && !inside;
     drag.ghost.style.opacity = drag.out ? '0.35' : '0.9';
@@ -1567,7 +1576,7 @@
       li.append(el('span', 'n', String(i + 1)), el('span', 'nm', s.name));
       const mv = el('span', 'mv');
       [['↑', -1, 'Move up'], ['↓', 1, 'Move down']].forEach(([t, d, l]) => { const b = el('button', null, t); b.title = l; b.setAttribute('aria-label', l); b.onclick = e => { e.stopPropagation(); invoke('move_song', { index: i, delta: d }).then(refresh).catch(err); }; mv.append(b); });
-      const x = el('button', null, '✕'); x.title = 'Remove from set'; x.setAttribute('aria-label', 'Remove from set'); x.onclick = e => { e.stopPropagation(); invoke('remove_song', { index: i }).then(refresh).catch(err); }; mv.append(x);
+      const x = el('button', null, '✕'); x.title = 'Remove from set'; x.setAttribute('aria-label', 'Remove from set'); x.onclick = e => { e.stopPropagation(); if (!confirm(`Remove ${s.name} from the set?`)) return; invoke('remove_song', { index: i }).then(refresh).catch(err); }; mv.append(x);
       li.append(mv);
       li.onclick = () => selectSong(i); li.onkeydown = e => { if (e.key === 'Enter') selectSong(i); };
       ol.append(li);
@@ -1870,28 +1879,41 @@
       toast(`${spec.name} is ready. It's in Music → Playback Rig → Click Songs.`);
     } catch (e2) { err(e2); } finally { $('#c-go').disabled = false; $('#c-go').textContent = 'Create song'; }
   };
+  // A picker or switch gives the keyboard back once it's been used, so Space and the arrows
+  // go to the transport, not to a routing menu, mid-song.
+  document.addEventListener('change', e => { if (e.target.matches('select,input[type=checkbox],input[type=radio]')) e.target.blur(); });
   document.addEventListener('keydown', e => {
     // In a form control the keys are its own, except Escape on a switch, picker or slider:
     // that still closes the open panel.
     if (e.target.closest('input,select,textarea')) {
-      const t = e.target, text = t.tagName === 'TEXTAREA' || (t.tagName === 'INPUT' && !['checkbox', 'radio', 'range', 'button'].includes(t.type));
-      if (e.key !== 'Escape' || text) return;
-      t.blur();
+      // Escape always leaves the field (and carries on to close the panel / cancel a jump),
+      // so the keyboard never stays stuck in a box mid-song.
+      if (e.key !== 'Escape') return;
+      e.target.blur();
     }
+    if (e.target.closest('.keypop')) return;
     const k = e.key;
+    // A held key repeats: transport keys act once per press.
+    if (e.repeat && /^( |n|N|r|R|v|V|l|L|ArrowRight|[0-9]|Escape)$/.test(k)) return;
     if ((e.metaKey || e.ctrlKey) && (k === 'z' || k === 'Z')) { e.preventDefault(); doUndo(); return; }
     if (e.metaKey || e.ctrlKey || e.altKey) return;
     if (k === ' ') { e.preventDefault(); send({ type: 'PlayStop' }); }
-    else if (k === 'n' || k === 'N' || k === 'ArrowRight') send({ type: 'Next' });
+    else if (k === 'n' || k === 'N' || (k === 'ArrowRight' && !e.target.closest('.vfader,[role=slider]'))) send({ type: 'Next' });
     else if (k === 'r' || k === 'R') send({ type: 'Repeat' });
     else if (k === 'v' || k === 'V') send({ type: 'Vamp' });
     else if (k === 'l' || k === 'L') setPage(page === 'live' ? 'edit' : 'live');
     else if (k === 'f' || k === 'F') { zoom.follow = !zoom.follow; renderStatus(); }
     else if (k === '=' || k === '+') zoomBy(1.5);
     else if (k === '-') zoomBy(1 / 1.5);
-    else if (k === '0' && sel && V.song && V.song.stems[sel.stem]) toggleClip(sel.block, V.song.stems[sel.stem].name);
-    else if ((k === 'Backspace' || k === 'Delete') && sel && V.song && V.song.stems[sel.stem]) { if (!clearTrim(sel.block, V.song.stems[sel.stem].name)) toast('That clip isn\'t trimmed.'); }
-    else if (k === 'Escape') { if (anyDrawer()) Object.values(drawers).forEach(d => { $(d).hidden = true; }); else send({ type: 'CancelJump' }); }
+    else if (k === '0' && page === 'edit' && sel && V.song && V.song.stems[sel.stem]) toggleClip(sel.block, V.song.stems[sel.stem].name);
+    else if ((k === 'Backspace' || k === 'Delete') && page === 'edit' && sel && V.song && V.song.stems[sel.stem]) { if (!clearTrim(sel.block, V.song.stems[sel.stem].name)) toast('That clip isn\'t trimmed.'); }
+    else if (k === 'Escape') {
+      // A jump or song cut waiting to happen is cancelled first; then panels close.
+      if (snap && snap.pending != null) send({ type: 'CancelJump' });
+      else if (V && V.jump_to != null) cutTo(V.jump_to);
+      else if (anyDrawer()) Object.values(drawers).forEach(d => { $(d).hidden = true; });
+      else send({ type: 'CancelJump' });
+    }
     else if (/^[1-9]$/.test(k) && blocks[+k - 1]) send({ type: 'Goto', block: +k - 1 });
   });
 
@@ -2021,8 +2043,10 @@
       const bar = m.firstChild; if (bar) { bar.style.setProperty('--lv', shown); bar.classList.toggle('clip', db > 0); }
     });
   }
-  let readyPoll = 0;
+  let readyPoll = 0, readyFor = null, polling = false, pollFails = 0;
   setInterval(async () => {
+    if (polling) return; // one at a time: never let a slow answer overwrite a newer one
+    polling = true;
     try {
       const s = await invoke('status'); const was = snap && snap.playing ? snap.semis || 0 : 0; snap = s.snapshot;
       if ((snap && snap.playing ? snap.semis || 0 : 0) !== was) showKey();
@@ -2041,10 +2065,18 @@
         }
       }
       // The next song loads in the background: show when it's ready.
-      if (V && V.song && !V.next_ready && V.current != null && V.setlist[V.current + 1] && ++readyPoll % 50 === 0) await refresh();
+      // (checked a limited number of times per song, so a next song that can't load doesn't
+      // keep redrawing the screen all service)
+      if (readyFor !== V?.current) { readyFor = V?.current; readyPoll = 0; }
+      if (V && V.song && !V.next_ready && V.current != null && V.setlist[V.current + 1] && ++readyPoll % 50 === 0 && readyPoll <= 50 * 15) await refresh();
       if (update && !updating) $('#updBtn').disabled = playing();
       if (learnWait != null && !s.learning) { learnWait = null; await refresh(); } else tick();
-    } catch (e) { /* closing */ }
+      if (pollFails >= 25) toast('The screen is back in touch with the audio.');
+      pollFails = 0;
+    } catch (e) {
+      // The audio keeps playing whatever the screen does; say so if the screen loses touch.
+      if (++pollFails === 25) { console.error(e); toast('The screen lost touch with the audio engine (the audio keeps going). If it doesn\'t come back, stop and restart the app between songs.', 15000); }
+    } finally { polling = false; }
   }, 40);
 
   (async () => {
