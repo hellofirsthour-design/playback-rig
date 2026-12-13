@@ -1842,7 +1842,16 @@
     $('#outHint').textContent = ((V.output && V.output.channels >= 4) ? 'By default Click & guide go to Out 3-4 (in-ears) and every other bus to Out 1-2 (front of house).' : 'Only 2 outputs, so everything plays on 1-2. Pick your audio interface to send click and guide to the in-ears.')
       + ' Plug in another interface and it gets its own routing; plug this one back in and yours comes back. If it is unplugged mid-service, the set stays loaded and it reconnects by itself.';
     renderPads();
-    const ms = $('#midiSel'); ms.innerHTML = ''; ms.append(new Option('None', '')); V.midi_inputs.forEach(m => ms.append(new Option(m, m))); ms.value = V.midi || '';
+    // Name each input plainly: which is the APC's right port, which is the audio interface's own.
+    const midiLabel = m => {
+      if (/apc mini/i.test(m)) return /notes/i.test(m) ? `${m}  (not this one: pick Control)` : `${m}  ✓ pads & faders`;
+      if (/midi ?mix/i.test(m)) return `${m}  ✓ faders & buttons`;
+      if (V.output && m.toLowerCase().includes(String(V.output.name || '').toLowerCase().slice(0, 7))) return `${m}  (your audio interface's MIDI port)`;
+      return m;
+    };
+    const ms = $('#midiSel'); ms.innerHTML = ''; ms.append(new Option('None', '')); V.midi_inputs.forEach(m => ms.append(new Option(midiLabel(m), m))); ms.value = V.midi || '';
+    const seen = V.midi_inputs.some(m => /apc mini|midi ?mix/i.test(m));
+    $('#midiNone').hidden = seen;
     // Buttons, then the faders: master and each bus (tracks follow their bus).
     const songs = Array.from({ length: SONG_BUTTONS }, (_, i) => ({ label: `Song ${i + 1}`, tap: { Song: i }, desc: V.setlist[i] ? `Now: ${V.setlist[i].name}` : 'Goes to this place in the set', song: true }));
     const rows = [...LEARN.filter(r => !r.fader), ...songs, ...LEARN.filter(r => r.fader), ...(V.all_buses || []).map((b, i) => ({ label: `${b.name} fader`, tap: { BusLevel: i }, fader: true })), ...(V.all_buses || []).map((b, i) => ({ label: `${b.name} mute`, tap: { BusMute: i }, song: true }))];
@@ -1868,6 +1877,15 @@
       const x = el('button', 'btn danger', 'Remove'); x.onclick = () => invoke('midi_unbind', { index: i }).then(refresh).catch(err);
       r.append(t, x); bl.append(r);
     });
+  }
+  function showMidiLast(m) {
+    const el2 = $('#midiLast'); if (!el2) return;
+    if (!V || !V.midi) { el2.textContent = 'Choose your controller above.'; return; }
+    if (!m) { el2.textContent = 'Nothing received yet: press a pad or move a fader.'; return; }
+    const [ago, b] = m, st = b[0] & 0xf0, ch = (b[0] & 0x0f) + 1;
+    const what = st === 0x90 && b[2] ? `Note ${b[1]} (ch ${ch})` : st === 0x80 || st === 0x90 ? `Note ${b[1]} off` : st === 0xb0 ? `Fader/knob CC ${b[1]} = ${b[2]}` : `Message ${b.join(' ')}`;
+    el2.textContent = `Last from your controller: ${what} · ${ago < 1 ? 'just now' : Math.round(ago) + ' s ago'}`;
+    el2.classList.toggle('fresh', ago < 1);
   }
   function renderPads() {
     const p = V.pads;
@@ -2021,6 +2039,7 @@
   T.event.listen('connection', e => {
     if (e.payload === 'audio-back') { toast('Audio interface reconnected. Press play to carry on.'); songKey = null; refresh(); }
     else if (e.payload === 'midi-back') toast('MIDI controller reconnected.');
+    else if (typeof e.payload === 'string' && e.payload.startsWith('midi-auto:')) { toast(`${e.payload.slice(10)} found: it's set up and ready (Setup → MIDI).`, 8000); refresh(); }
   });
   T.event.listen('dropped', e => {
     const r = e.payload;
@@ -2129,6 +2148,7 @@
       if (s.pad_changed) { await refresh(); return; }
       renderConn(s);
       if (s.levels) showMeters(s.levels, s.master_level);
+      if (!$('#setupDrawer').hidden) showMidiLast(s.midi_last);
       if (V && V.free_click && s.free_click !== V.free_click.on) { V.free_click.on = s.free_click; if (page === 'live') renderLiveTab(); }
       // The Drummer changes on the bar (and stops by itself after a Stop): keep its page true.
       if (V && V.drum && s.drum) {

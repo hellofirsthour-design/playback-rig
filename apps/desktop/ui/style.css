@@ -756,3 +756,5 @@ body.live-mode .bar .lcd { display: none }
 .setform .hint, .setform .setdel { grid-column: 1 / -1 }
 .setdel { display: flex; justify-content: space-between; align-items: center; gap: 8px; font-size: 13px }
 #lvSetName { overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
+.midilast { font-family: var(--f-mono); font-size: 12px }
+.midilast.fresh { color: var(--play) }

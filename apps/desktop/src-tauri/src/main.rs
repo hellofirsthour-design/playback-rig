@@ -438,6 +438,8 @@ struct Core {
     map: Mutex<MidiMap>,
     /// What the Drummer is doing (written by the audio thread).
     drum: Arc<Mutex<audio::DrumState>>,
+    /// The last MIDI message received: when (ms since start) and what it was.
+    midi_last: Mutex<Option<(u64, [u8; 3], usize)>>,
     /// Controller faders' soft takeover: (last position, level they set).
     pickup: Mutex<std::collections::HashMap<String, (Option<f32>, Option<f32>)>>,
     config_dir: PathBuf,
@@ -1058,6 +1060,14 @@ fn start_midi(core: &Arc<Core>, app: &AppHandle, name: &str) -> Result<midi_io::
     midi_io::open(name, move |bytes| {
         // A bug in handling one message must never take the app down mid-service.
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            // (for Setup → MIDI: shows that the controller is getting through)
+            if let Ok(mut l) = core.midi_last.try_lock() {
+                let mut b = [0u8; 3];
+                for (d, s) in b.iter_mut().zip(bytes.iter()) {
+                    *d = *s;
+                }
+                *l = Some((core.now_ms(), b, bytes.len()));
+            }
             let ev = core.map.lock().unwrap_or_else(|e| e.into_inner()).handle(bytes, core.now_ms());
             if let Some(ev) = ev {
                 dispatch(&core, &app, ev);
@@ -1167,6 +1177,28 @@ fn reinstall(st: &AppState) {
 
 fn watch_midi(app: &AppHandle, st: &AppState, w: &midi_io::Watcher) {
     let want = st.settings.lock().unwrap_or_else(|e| e.into_inner()).midi.clone();
+    // The APC mini (or a MIDImix) is plugged in but the app is listening to something else
+    // with nothing assigned (e.g. the audio interface's own MIDI port): switch to it.
+    let names = w.names();
+    let has_bindings = !st.core.map.lock().unwrap_or_else(|e| e.into_inner()).bindings.is_empty();
+    if let Some(name) = recover::pick_controller(want.as_deref(), has_bindings, &names, |n| is_apc(n) || is_midimix(n)) {
+        *st.midi.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        if let Ok(p) = start_midi(&st.core, app, &name) {
+            *st.midi.lock().unwrap_or_else(|e| e.into_inner()) = Some(p);
+            if !has_bindings {
+                if let Some(l) = layout_for(&name) {
+                    st.core.map.lock().unwrap_or_else(|e| e.into_inner()).bindings = l;
+                    st.core.save_map();
+                }
+            }
+            open_lights(st, Some(&name));
+            st.settings.lock().unwrap_or_else(|e| e.into_inner()).midi = Some(name.clone());
+            st.save_settings();
+            st.core.midi_lost.store(false, Ordering::Release);
+            let _ = app.emit("connection", format!("midi-auto:{name}"));
+        }
+        return;
+    }
     let connected = st.midi.lock().unwrap_or_else(|e| e.into_inner()).is_some();
     match recover::midi_step(want.as_deref(), connected, &w.names()) {
         recover::Step::Drop => {
@@ -2284,6 +2316,8 @@ struct Status {
     master_level: f32,
     /// What the Drummer is doing.
     drum: audio::DrumState,
+    /// The last MIDI message: (seconds ago, its bytes).
+    midi_last: Option<(f64, Vec<u8>)>,
 }
 
 #[tauri::command]
@@ -2382,6 +2416,7 @@ fn status(app: AppHandle, state: State<'_, AppState>) -> Status {
         levels,
         master_level,
         drum: *state.core.drum.lock().unwrap_or_else(|e| e.into_inner()),
+        midi_last: (*state.core.midi_last.lock().unwrap_or_else(|e| e.into_inner())).map(|(t, b, n)| ((state.core.now_ms().saturating_sub(t)) as f64 / 1000.0, b[..n.min(3)].to_vec())),
     }
 }
 
@@ -4061,6 +4096,7 @@ fn main() {
                 map: Mutex::new(map),
                 pickup: Default::default(),
                 drum: Default::default(),
+                midi_last: Mutex::new(None),
                 config_dir: dir,
                 data_dir,
                 start: Instant::now(),
@@ -4343,6 +4379,7 @@ mod tests {
                 map: Mutex::new(MidiMap::default()),
                 pickup: Default::default(),
                 drum: Default::default(),
+                midi_last: Mutex::new(None),
                 config_dir: dir.clone(),
                 data_dir: dir,
                 start: Instant::now(),

@@ -242,6 +242,8 @@
   <div class="card">
     <h3>MIDI controller</h3>
     <div class="form one"><label>MIDI input<select id="midiSel"></select></label></div>
+    <p class="hint warnline" id="midiNone" hidden>No APC mini or MIDImix is showing. If it's plugged in: use a data USB cable (many only charge), plug it straight into the Mac, and check it appears in Audio MIDI Setup → Window → Show MIDI Studio. The app picks it up by itself as soon as the Mac sees it.</p>
+    <p class="hint midilast" id="midiLast"></p>
     <p class="hint">Press <b>Learn</b>, then press the button (or move the fader) on your controller. Faders are the master and the buses, the way you would map them in Ableton; tracks follow their bus.</p>
     <p class="hint warnline" id="apcNotes" hidden>This is the APC mini's <b>Notes</b> port. Pick the one ending in <b>Control</b> for the pads, faders and lights.</p>
     <div class="mixmap" id="midimixBtn" hidden>

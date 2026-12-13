@@ -48,11 +48,40 @@ pub fn midi_step(want: Option<&str>, connected: bool, listed: &[String]) -> Step
     }
 }
 
+/// The controller to switch to by itself: a known controller (`known`, e.g. the APC
+/// mini's Control port) that's plugged in, when the input in use isn't one and nothing has
+/// been assigned to it (so nothing set up by hand is ever overridden). The APC is preferred.
+pub fn pick_controller(want: Option<&str>, has_bindings: bool, listed: &[String], known: impl Fn(&str) -> bool) -> Option<String> {
+    if want.is_some_and(|w| known(w) && listed.iter().any(|l| l == w)) {
+        return None; // already on a controller that's here
+    }
+    if has_bindings && want.is_some() {
+        return None; // something was set up by hand
+    }
+    let mut ks: Vec<&String> = listed.iter().filter(|l| known(l)).collect();
+    ks.sort_by_key(|l| !l.to_ascii_lowercase().contains("apc"));
+    ks.first().map(|s| s.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     fn l(v: &[&str]) -> Vec<String> {
         v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn the_apc_is_picked_over_the_interfaces_midi_port() {
+        let known = |n: &str| n.to_ascii_lowercase().contains("apc mini") && !n.to_ascii_lowercase().contains("notes");
+        let here = l(&["UMC1820", "APC mini mk2 Notes", "APC mini mk2 Control"]);
+        // On the interface's MIDI port with nothing assigned: switch to the APC.
+        assert_eq!(pick_controller(Some("UMC1820"), false, &here, known), Some("APC mini mk2 Control".into()));
+        assert_eq!(pick_controller(None, false, &here, known), Some("APC mini mk2 Control".into()));
+        // Already on it, or something set up by hand on another input: leave it.
+        assert_eq!(pick_controller(Some("APC mini mk2 Control"), true, &here, known), None);
+        assert_eq!(pick_controller(Some("UMC1820"), true, &here, known), None);
+        // No APC plugged in: nothing to do.
+        assert_eq!(pick_controller(Some("UMC1820"), false, &l(&["UMC1820"]), known), None);
     }
 
     #[test]
