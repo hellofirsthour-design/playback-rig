@@ -211,7 +211,7 @@
     <div class="routes" id="busRoutes"></div>
     <div class="form one" style="margin-top:8px">
       <label>Built-in click goes to<select id="clickRoute"></select></label>
-      <label>Click level<input id="clickGain" type="range" min="0" max="1.5" step="0.01"></label>
+      <label>Click level<input id="clickGain" data-reset="0.8" type="range" min="0" max="1.5" step="0.01"></label>
     </div>
     <div class="blendrow"><span class="lbl">Blend</span><div id="blendSeg"></div></div>
     <label class="chk"><input type="checkbox" id="announceChk"> Announce the next song: in a Smooth transition or a cut to another song, a voice says where it's going ("Worthy. Instrumental.") in the guide's output, a beat before the change. For when whoever runs tracks isn't calling cues.</label>
@@ -235,7 +235,7 @@
     <p class="hint" id="padHint">Pads are sustained tonic drones, one audio file per key (like MultiTracks pad packs). The key goes in each file's name, e.g. "A Pad.wav".</p>
     <div class="row"><button class="btn" id="padFolder">Choose pads folder</button></div>
     <div class="form one" style="margin-top:8px">
-      <label>Pad level<input id="padLevel" type="range" min="0" max="1.5" step="0.01"></label>
+      <label>Pad level<input id="padLevel" data-reset="0.6" type="range" min="0" max="1.5" step="0.01"></label>
       <label>Pad goes to<select id="padRoute"></select></label>
     </div>
   </div>

@@ -42,6 +42,11 @@
   }
   // Replays an entrance animation on an element (CSS does the work; nothing runs while it sits still).
   function enter(el, cls = 'enter') { if (!el) return; el.classList.remove(cls); void el.offsetWidth; el.classList.add(cls); }
+  // Double-click a level slider: back to its starting level (0 dB for tracks and buses).
+  document.addEventListener('dblclick', e => {
+    const r = e.target; if (!(r instanceof HTMLInputElement) || r.type !== 'range' || r.dataset.reset == null || r.disabled) return;
+    r.value = r.dataset.reset; r.dispatchEvent(new Event('input', { bubbles: true })); r.dispatchEvent(new Event('change', { bubbles: true }));
+  });
   document.addEventListener('animationend', e => { const c = e.target.classList; if (c && c.contains('enter')) c.remove('enter'); });
   const err = e => toast(String(e));
   const playing = () => !!(snap && snap.playing);
@@ -373,7 +378,7 @@
     step: 0.01,
   };
   const linLaw = max => ({ max, toPos: g => g / max, fromPos: p => Math.max(0, Math.min(1, p)) * max, label: g => Math.round(g * 100) + '%', marks: [[2, '+6'], [1, '0'], [0.5, '-6'], [0.25, '-12'], [0, '∞']].filter(([g]) => g <= max + 1e-6), step: 0.02 });
-  function faderStrip(name, value, max, onInput, muted, onMute, label, meter) {
+  function faderStrip(name, value, max, onInput, muted, onMute, label, meter, reset = 1) {
     const law = max === 'db' ? dbLaw : linLaw(max);
     const r = el('div', 'vstrip' + (muted ? ' off' : ''));
     const v = el('span', 'vval', law.label(value));
@@ -393,7 +398,7 @@
     fd.onpointerdown = e => { if (e.button !== 0) return; e.preventDefault(); fd.setPointerCapture(e.pointerId); fd.focus(); fd.dataset.drag = '1'; setPos(fromY(e)); };
     fd.onpointermove = e => { if (fd.dataset.drag) setPos(fromY(e)); };
     fd.onpointerup = fd.onpointercancel = () => { delete fd.dataset.drag; };
-    fd.ondblclick = () => set(1);
+    fd.ondblclick = () => set(reset); // double-click: back to where it started (0 dB unless said)
     fd.onwheel = e => { if (Math.abs(e.deltaY) > Math.abs(e.deltaX)) { e.preventDefault(); setPos(law.toPos(val) - e.deltaY * 0.002); } };
     fd.onkeydown = e => { const k = { ArrowUp: law.step, ArrowDown: -law.step, PageUp: 0.1, PageDown: -0.1 }[e.key]; if (k) { e.preventDefault(); e.stopPropagation(); setPos(law.toPos(val) + k); } };
     // Scale marks beside the fader, in dB like a desk.
@@ -453,8 +458,8 @@
       const g = el('div', 'strips');
       (V.buses || []).forEach(b => g.append(tint(b, faderStrip(b.name, b.gain, 'db', x => { b.gain = x; send({ type: 'BusGain', bus: b.id, gain: x }); if (V.song && !V.song_mix) { V.song_mix = true; } }, b.muted,
         async () => { b.muted = !b.muted; await send({ type: 'BusMute', bus: b.id, muted: b.muted }); renderHeads(); renderLiveTab(); dirty = true; }, null, 'bus:' + b.id))));
-      g.append(faderStrip('Click (built-in)', V.click_gain, 1.5, x => { V.click_gain = x; send({ type: 'ClickGain', gain: x }); }, null, null));
-      g.append(faderStrip('Pad', V.pads.level, 1.5, x => { V.pads.level = x; invoke('pad_mix', { level: x, route: null }).catch(err); }, !V.pads.on, () => togglePad()));
+      g.append(faderStrip('Click (built-in)', V.click_gain, 1.5, x => { V.click_gain = x; send({ type: 'ClickGain', gain: x }); }, null, null, null, null, 0.8));
+      g.append(faderStrip('Pad', V.pads.level, 1.5, x => { V.pads.level = x; invoke('pad_mix', { level: x, route: null }).catch(err); }, !V.pads.on, () => togglePad(), null, null, 0.6));
       if (!(V.buses || []).length) box.append(el('p', 'hint', 'Load a song to see its buses.'));
       box.append(g);
     } else if (liveTab === 'drum') {
@@ -483,7 +488,7 @@
       const on = el('button', 'btn big tog pad' + (pd.on ? ' on' : ''), pd.on ? 'Pad on' : 'Pad off'); on.onclick = () => togglePad();
       const songBtn = el('button', 'btn big' + (pd.on && !pd.chosen ? ' on' : ''), pd.song_key ? `Song key (${pd.song_key})` : 'Song key');
       songBtn.onclick = () => invoke('pad_key', { key: null }).then(refresh).catch(err);
-      const lv = el('input'); lv.type = 'range'; lv.min = 0; lv.max = 1.5; lv.step = 0.01; lv.value = pd.level; lv.setAttribute('aria-label', 'Pad level');
+      const lv = el('input'); lv.type = 'range'; lv.min = 0; lv.max = 1.5; lv.step = 0.01; lv.value = pd.level; lv.dataset.reset = 0.6; lv.setAttribute('aria-label', 'Pad level');
       lv.oninput = () => { pd.level = +lv.value; invoke('pad_mix', { level: pd.level, route: null }).catch(err); };
       row.append(on, songBtn, el('span', 'lbl', 'Level'), lv);
       box.append(row);
@@ -532,7 +537,7 @@
       ci.onclick = () => { $('#countBtn').click(); renderLiveTab(); };
       r1.append(bc, ci);
       const r2 = el('div', 'crow');
-      const lv = el('input'); lv.type = 'range'; lv.min = 0; lv.max = 1.5; lv.step = 0.01; lv.value = V.click_gain; lv.setAttribute('aria-label', 'Click level');
+      const lv = el('input'); lv.type = 'range'; lv.min = 0; lv.max = 1.5; lv.step = 0.01; lv.value = V.click_gain; lv.dataset.reset = 0.8; lv.setAttribute('aria-label', 'Click level');
       const lvv = el('span', 'cval', Math.round(V.click_gain * 100) + '%');
       lv.oninput = () => { V.click_gain = +lv.value; lvv.textContent = Math.round(V.click_gain * 100) + '%'; send({ type: 'ClickGain', gain: V.click_gain }); };
       r2.append(el('span', 'plbl', 'Level'), lv, lvv);
@@ -651,7 +656,7 @@
     c3.append(t, tr, r3);
     // Level.
     const c4 = el('div', 'ccard');
-    const g = el('div', 'strips'); g.append(faderStrip('Drummer', S.gain ?? 0.9, 'db', x => { S.gain = x; invoke('drummer', { a: { type: 'Gain', gain: x } }).catch(err); }, null, null));
+    const g = el('div', 'strips'); g.append(faderStrip('Drummer', S.gain ?? 0.9, 'db', x => { S.gain = x; invoke('drummer', { a: { type: 'Gain', gain: x } }).catch(err); }, null, null, null, null, 0.9));
     c4.title = 'Goes where the Drums bus goes (front of house). Kit: DRSKit by the DrumGizmo team and DRSDrums, CC BY 4.0.';
     c4.classList.add('dlevelcard');
     c4.append(g);
@@ -1154,7 +1159,7 @@
         const nm = el('b', null, b.name);
         nm.title = `${b.stems.length} track${b.stems.length === 1 ? '' : 's'} · double-click to rename · drag a track here to move it to this bus`;
         nm.ondblclick = () => renameBus(b, nm);
-        const f = el('input'); f.type = 'range'; f.min = 0; f.max = 1.5; f.step = 0.01; f.value = b.gain; f.id = 'bus-' + b.id; f.setAttribute('aria-label', `${b.name} bus level`);
+        const f = el('input'); f.type = 'range'; f.min = 0; f.max = 1.5; f.step = 0.01; f.value = b.gain; f.id = 'bus-' + b.id; f.dataset.reset = 1; f.setAttribute('aria-label', `${b.name} bus level`);
         f.oninput = () => { b.gain = +f.value; send({ type: 'BusGain', bus: b.id, gain: b.gain }); };
         const m = el('button', 'm' + (b.muted ? ' on' : ''), 'M'); m.title = `Mute all of ${b.name}`; m.setAttribute('aria-pressed', b.muted);
         m.onclick = async () => { b.muted = !b.muted; await send({ type: 'BusMute', bus: b.id, muted: b.muted }); if (solo.size) applySolo(); renderHeads(); dirty = true; };
@@ -1172,7 +1177,7 @@
       const ln = el('div', 'ln'); const tn = el('b', 'grab', st.name); tn.title = 'Drag onto a bus header to move this track to that bus'; ln.append(tn);
       tn.onpointerdown = e => startTrackDrag(e, st.name, r);
       if (st.part && (V.band || []).includes(st.part)) { r.classList.add('live'); const lt = el('span', 'livetag', 'LIVE'); lt.title = 'Played live tonight (Live page → Live tonight): this track is quiet'; ln.append(lt); }
-      const f = el('input'); f.type = 'range'; f.min = 0; f.max = 1.5; f.step = 0.01; f.value = st.gain; f.id = 'fader-' + i; f.setAttribute('aria-label', `${st.name} level`);
+      const f = el('input'); f.type = 'range'; f.min = 0; f.max = 1.5; f.step = 0.01; f.value = st.gain; f.id = 'fader-' + i; f.dataset.reset = 1; f.setAttribute('aria-label', `${st.name} level`);
       f.oninput = () => { st.gain = +f.value; send({ type: 'StemGain', stem: i, gain: st.gain }); };
       ln.append(f);
       const ms = el('div', 'ms');
