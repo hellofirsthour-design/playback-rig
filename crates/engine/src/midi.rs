@@ -124,7 +124,30 @@ impl Default for MidiMap {
     }
 }
 
-/// The fader law shared with the screen (bus and master faders): unity at three-quarters
+/// The bus fader law, shared with the screen: 0 dB at the very top (a bus never boosts),
+/// so pushing a controller fader all the way up always lands exactly back at 0.0 dB.
+/// -15 dB halfway, -60 dB just above the bottom, silence at the bottom.
+pub fn bus_gain(pos: f32) -> f32 {
+    let p = pos.clamp(0.0, 1.0);
+    if p <= 0.001 {
+        return 0.0;
+    }
+    if p >= 0.999 {
+        return 1.0;
+    }
+    10f32.powf(-60.0 * (1.0 - p).powi(2) / 20.0)
+}
+
+/// Where a gain sits on the bus fader (0..1); anything at or above 0 dB is the top.
+pub fn bus_pos(gain: f32) -> f32 {
+    if gain <= 0.0 {
+        return 0.0;
+    }
+    let db = (20.0 * gain.log10()).clamp(-60.0, 0.0);
+    1.0 - (-db / 60.0).sqrt()
+}
+
+/// The master fader law, shared with the screen: unity at three-quarters
 /// of the travel, +10 dB at the top, -60 dB just above the bottom, silence at the bottom.
 pub fn db_gain(pos: f32) -> f32 {
     let p = pos.clamp(0.0, 1.0);
@@ -331,6 +354,19 @@ mod tests {
         assert_eq!(m.handle(&[0x90, 24, 127], 45), Some(Event::Fire(Action::DrumStartStop)), "row 4, pad 1");
         assert_eq!(m.handle(&[0x90, 13, 127], 46), Some(Event::Fire(Action::DrumLevel(5))), "row 2, pad 6");
         assert_eq!(m.handle(&[0xb0, 56, 127], 50), Some(Event::Level(Action::MasterLevel, 1.0)));
+    }
+
+    #[test]
+    fn a_bus_fader_all_the_way_up_is_exactly_0_db() {
+        assert_eq!(bus_gain(127.0 / 127.0), 1.0, "the top is 0.0 dB");
+        assert_eq!(bus_gain(0.0), 0.0);
+        assert!((20.0 * bus_gain(0.5).log10() + 15.0).abs() < 0.01, "halfway is -15 dB");
+        assert!(bus_gain(126.0 / 127.0) < 1.0, "never above 0 dB");
+        assert_eq!(bus_pos(1.0), 1.0);
+        assert_eq!(bus_pos(2.0), 1.0, "an old boosted level sits at the top");
+        for g in [0.01f32, 0.1, 0.5, 0.9] {
+            assert!((bus_gain(bus_pos(g)) - g).abs() / g < 1e-3, "{g}");
+        }
     }
 
     #[test]

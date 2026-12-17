@@ -207,6 +207,9 @@ impl Default for Bus {
 
 /// Highest fader level: +10 dB (the output limiter keeps it from clipping).
 const MAX_GAIN: f32 = 3.1623;
+/// Highest bus level: 0 dB (0.21.7). A bus fader all the way up is exactly where it
+/// started, on screen and on the controller. Older mixes saved above 0 dB play at 0 dB.
+const BUS_MAX: f32 = 1.0;
 
 /// The built-in buses and the track groups (songfile::stem_category) that go to each.
 const DEFAULT_BUSES: [(&str, &str, &[u8]); 9] = [
@@ -335,7 +338,7 @@ fn effective(settings: &Settings, file: &SongFile, st: &songfile::StemFile) -> (
     let id = settings.bus_id_for(&st.name);
     let b = settings.bus_for(&st.name);
     let (g, m) = file.bus_mix.get(&id).map_or((b.gain, b.muted), |l| (l.gain, l.muted));
-    (st.gain * g, st.muted || m || settings.plays_live(&st.name), settings.bus_route(&id))
+    (st.gain * g.min(BUS_MAX), st.muted || m || settings.plays_live(&st.name), settings.bus_route(&id))
 }
 
 impl Settings {
@@ -868,7 +871,8 @@ fn fader(v: f32) -> f32 {
 /// A bus's level and mute as heard now: the song's own mix, else the default mix.
 fn bus_level(s: &Settings, song: Option<&Loaded>, id: &str) -> (f32, bool) {
     let def = s.bus_list.iter().find(|b| b.id == id).map_or((1.0, false), |b| (b.gain, b.muted));
-    song.and_then(|l| l.file.bus_mix.get(id)).map_or(def, |l| (l.gain, l.muted))
+    let (g, m) = song.and_then(|l| l.file.bus_mix.get(id)).map_or(def, |l| (l.gain, l.muted));
+    (g.min(BUS_MAX), m)
 }
 
 /// Soft takeover for a controller fader (see midi::picks_up). Once it has taken over it
@@ -922,8 +926,8 @@ fn dispatch(core: &Core, app: &AppHandle, ev: Event) {
                 s.bus_list.get(i).map(|b| (b.id.clone(), bus_level(&s, song.as_ref(), &b.id).0))
             };
             let Some((id, cur)) = cur else { return };
-            let g = midi::db_gain(v);
-            if take_over(core, &format!("bus:{id}"), cur, midi::db_pos(cur), v, g) {
+            let g = midi::bus_gain(v);
+            if take_over(core, &format!("bus:{id}"), cur, midi::bus_pos(cur), v, g) {
                 let _ = cmd(st, UiCmd::BusGain { bus: id.clone(), gain: g });
                 let _ = app.emit("bus-level", (id, g));
             }
@@ -2229,6 +2233,7 @@ fn view(state: &AppState) -> AppView {
         .iter()
         .map(|b| {
             let (gain, muted) = bus_mix.get(&b.id).map_or((b.gain, b.muted), |l| (l.gain, l.muted));
+            let gain = gain.min(BUS_MAX);
             BusView { id: b.id.clone(), custom: b.custom, name: b.name.clone(), gain, muted, route: Some(s.bus_route(&b.id)), stems: vec![] }
         })
         .collect();
@@ -2846,7 +2851,7 @@ fn cmd(state: State<'_, AppState>, c: UiCmd) -> Result<(), String> {
             // Bus levels are part of the song's own mix (the default mix is only for
             // songs you haven't mixed). With no song loaded they set the default.
             UiCmd::BusGain { bus, gain } => {
-                set_bus_level(&mut s, song.as_mut(), &bus, Some(gain.clamp(0.0, MAX_GAIN)), None, &mut save_song, &mut save_settings);
+                set_bus_level(&mut s, song.as_mut(), &bus, Some(if gain.is_finite() { gain.clamp(0.0, BUS_MAX) } else { 1.0 }), None, &mut save_song, &mut save_settings);
                 if let Some(l) = song.as_ref() {
                     push_mix(core, &s, &l.file);
                 }
@@ -4583,6 +4588,10 @@ mod tests {
         own.bus_mix.insert("guitars".into(), songfile::BusLevel { gain: 0.8, muted: false });
         assert_eq!(effective(&st, &own, eg), (0.8, false, Route::Pair(4)), "the song's mix wins, the output stays the bus's");
         assert_eq!(effective(&st, f, eg).0, 0.5, "other songs keep the default mix");
+        // 0.21.7: a bus never goes above 0 dB, so an older mix saved boosted plays at 0 dB
+        own.bus_mix.insert("guitars".into(), songfile::BusLevel { gain: 1.8, muted: false });
+        assert_eq!(effective(&st, &own, eg).0, 1.0, "a boosted bus plays at 0 dB");
+        own.bus_mix.insert("guitars".into(), songfile::BusLevel { gain: 0.8, muted: false });
         // Band tonight: drums and bass played live go quiet in every song, own mix or not
         st.band = vec!["drums".into(), "bass".into()];
         assert!(effective(&st, f, &f.stems[2]).1, "drums quiet");

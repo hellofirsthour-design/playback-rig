@@ -377,9 +377,19 @@
     marks: [[3.1623, '+10'], [1.7783, '+5'], [1, '0'], [0.5623, '-5'], [0.3162, '-10'], [0.1, '-20'], [0, '∞']],
     step: 0.01,
   };
+  // 'bus': 0 dB at the very top (buses never boost), so a controller fader pushed all the
+  // way up is exactly back where it started. Same law as midi::bus_gain.
+  const busLaw = {
+    max: 1,
+    toPos: g => { if (g <= 0) return 0; const d = Math.max(-60, Math.min(0, 20 * Math.log10(g))); return 1 - Math.sqrt(-d / 60); },
+    fromPos: p => { p = Math.max(0, Math.min(1, p)); if (p <= 0.001) return 0; if (p >= 0.999) return 1; return 10 ** (-60 * (1 - p) ** 2 / 20); },
+    label: dbLaw.label,
+    marks: [[1, '0'], [0.5623, '-5'], [0.3162, '-10'], [0.1, '-20'], [0.0316, '-30'], [0, '∞']],
+    step: 0.01,
+  };
   const linLaw = max => ({ max, toPos: g => g / max, fromPos: p => Math.max(0, Math.min(1, p)) * max, label: g => Math.round(g * 100) + '%', marks: [[2, '+6'], [1, '0'], [0.5, '-6'], [0.25, '-12'], [0, '∞']].filter(([g]) => g <= max + 1e-6), step: 0.02 });
   function faderStrip(name, value, max, onInput, muted, onMute, label, meter, reset = 1) {
-    const law = max === 'db' ? dbLaw : linLaw(max);
+    const law = max === 'db' ? dbLaw : max === 'bus' ? busLaw : linLaw(max);
     const r = el('div', 'vstrip' + (muted ? ' off' : ''));
     const v = el('span', 'vval', law.label(value));
     const body = el('div', 'vbody');
@@ -456,7 +466,7 @@
         box.append(h);
       }
       const g = el('div', 'strips');
-      (V.buses || []).forEach(b => g.append(tint(b, faderStrip(b.name, b.gain, 'db', x => { b.gain = x; send({ type: 'BusGain', bus: b.id, gain: x }); if (V.song && !V.song_mix) { V.song_mix = true; } }, b.muted,
+      (V.buses || []).forEach(b => g.append(tint(b, faderStrip(b.name, b.gain, 'bus', x => { b.gain = x; send({ type: 'BusGain', bus: b.id, gain: x }); if (V.song && !V.song_mix) { V.song_mix = true; } }, b.muted,
         async () => { b.muted = !b.muted; await send({ type: 'BusMute', bus: b.id, muted: b.muted }); renderHeads(); renderLiveTab(); dirty = true; }, null, 'bus:' + b.id))));
       g.append(faderStrip('Click (built-in)', V.click_gain, 1.5, x => { V.click_gain = x; send({ type: 'ClickGain', gain: x }); }, null, null, null, null, 0.8));
       g.append(faderStrip('Pad', V.pads.level, 1.5, x => { V.pads.level = x; invoke('pad_mix', { level: x, route: null }).catch(err); }, !V.pads.on, () => togglePad(), null, null, 0.6));
@@ -1159,7 +1169,7 @@
         const nm = el('b', null, b.name);
         nm.title = `${b.stems.length} track${b.stems.length === 1 ? '' : 's'} · double-click to rename · drag a track here to move it to this bus`;
         nm.ondblclick = () => renameBus(b, nm);
-        const f = el('input'); f.type = 'range'; f.min = 0; f.max = 1.5; f.step = 0.01; f.value = b.gain; f.id = 'bus-' + b.id; f.dataset.reset = 1; f.setAttribute('aria-label', `${b.name} bus level`);
+        const f = el('input'); f.type = 'range'; f.min = 0; f.max = 1; f.step = 0.01; f.value = b.gain; f.id = 'bus-' + b.id; f.dataset.reset = 1; f.setAttribute('aria-label', `${b.name} bus level`);
         f.oninput = () => { b.gain = +f.value; send({ type: 'BusGain', bus: b.id, gain: b.gain }); };
         const m = el('button', 'm' + (b.muted ? ' on' : ''), 'M'); m.title = `Mute all of ${b.name}`; m.setAttribute('aria-pressed', b.muted);
         m.onclick = async () => { b.muted = !b.muted; await send({ type: 'BusMute', bus: b.id, muted: b.muted }); if (solo.size) applySolo(); renderHeads(); dirty = true; };
