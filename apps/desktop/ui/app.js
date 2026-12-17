@@ -268,7 +268,7 @@
 
   /* ---------- Look (themes) ---------- */
   const THEMES = [['graphite', 'Graphite', '#17181b', '#ff6a1a'], ['midnight', 'Midnight', '#101724', '#4c9dff'], ['studio', 'Studio', '#3b3b3b', '#ff9a3c'],
-    ['sanctuary', 'Sanctuary', '#1b1612', '#e8913a'], ['daylight', 'Daylight', '#f3f3ef', '#e5560b']];
+    ['sanctuary', 'Sanctuary', '#1b1612', '#e8913a'], ['daylight', 'Daylight', '#f3f3ef', '#e5560b'], ['christmas', 'Christmas', '#172a21', '#e0343c']];
   let theme = 'graphite';
   try { theme = localStorage.getItem('rig.theme') || 'graphite'; } catch (e) { /* storage off */ }
   function setTheme(t) {
@@ -1604,10 +1604,13 @@
 
   // Saved sets: pick one, start a new one, save a copy, rename, delete. Each set keeps its
   // own songs and its own copy of every song's settings.
-  let setsCache = [], setMode = null;
+  let setsCache = [], setMode = null, setDraft = null; // setDraft: the name being typed, kept across redraws
   async function loadSets() { try { setsCache = await invoke('sets_list'); } catch (e) { setsCache = []; } renderSetBar(); }
   function renderSetBar() {
-    const box = $('#setBar'); if (!box || !V) return; box.innerHTML = '';
+    const box = $('#setBar'); if (!box || !V) return;
+    const ae = document.activeElement, typing = box.contains(ae) && ae.tagName === 'INPUT';
+    if (box.contains(ae) && ae.tagName === 'SELECT') return; // its menu is open: a redraw would close it
+    box.innerHTML = '';
     const cur = V.set ? V.set[0] : null;
     const row = el('div', 'setrow');
     const sel = el('select'); sel.setAttribute('aria-label', 'Saved set');
@@ -1620,28 +1623,32 @@
       invoke('set_open', { id: sel.value }).then(async v => { await refresh(v); await loadSets(); toast(`Opened ${V.set ? V.set[1] : 'the set'}.`); if (V.current != null && V.setlist[V.current] && V.setlist[V.current].found) selectSong(V.current); }).catch(err);
     };
     row.append(sel);
-    const btn = (t, tip, mode) => { const b = el('button', 'btn small', t); b.title = tip; b.onclick = () => { setMode = setMode === mode ? null : mode; renderSetBar(); }; return b; };
+    const btn = (t, tip, mode) => { const b = el('button', 'btn small', t); b.title = tip; b.onclick = () => { setMode = setMode === mode ? null : mode; setDraft = null; renderSetBar(); }; return b; };
     const acts = el('div', 'setacts');
     acts.append(btn('New', 'Start an empty set', 'new'), btn('Save as', 'Save a copy of this set (songs and all their settings) under a new name', 'copy'), btn('Rename', 'Rename this set', 'rename'));
     const del = el('button', 'btn small danger', 'Delete'); del.title = 'Delete a set that isn\'t open';
-    del.onclick = () => { setMode = setMode === 'delete' ? null : 'delete'; renderSetBar(); };
+    del.onclick = () => { setMode = setMode === 'delete' ? null : 'delete'; setDraft = null; renderSetBar(); };
     acts.append(del);
     box.append(row, acts);
     if (setMode === 'new' || setMode === 'copy' || setMode === 'rename') {
       const f = el('div', 'setform');
       const inp = el('input'); inp.type = 'text'; inp.placeholder = setMode === 'rename' ? 'Set name' : 'e.g. Christmas Eve'; inp.value = setMode === 'rename' && V.set ? V.set[1] : (setMode === 'copy' && V.set ? V.set[1] + ' copy' : '');
       inp.setAttribute('aria-label', 'Set name');
+      const fresh = setDraft == null; if (!fresh) inp.value = setDraft; setDraft = inp.value;
+      inp.oninput = () => { setDraft = inp.value; };
       const ok = el('button', 'btn go small', setMode === 'rename' ? 'Rename' : setMode === 'copy' ? 'Save copy' : 'Create');
       const go = () => {
         const name = inp.value.trim(); if (!name) { toast('Give the set a name.'); return; }
         const call = setMode === 'rename' ? invoke('set_rename', { id: cur, name }) : invoke('set_new', { name, copy: setMode === 'copy' });
-        const was = setMode; setMode = null;
+        const was = setMode; setMode = null; setDraft = null;
         call.then(async v => { await refresh(v); await loadSets(); toast(was === 'rename' ? 'Renamed.' : was === 'copy' ? `Saved as ${name}. You're in the copy now.` : `${name} is open. Add its songs.`); }).catch(err);
       };
       ok.onclick = go; inp.onkeydown = e => { if (e.key === 'Enter') go(); };
       f.append(inp, ok);
       if (setMode === 'copy') f.append(el('p', 'hint', 'The copy keeps every song\'s key, arrangement, mix and transitions. Changes in one set never touch the other.'));
-      box.append(f); setTimeout(() => inp.focus(), 0);
+      // Focus only when the form first opens or was being typed in: a refresh mid-song must not
+      // pull the keyboard into this box (Space would stop working for the transport).
+      box.append(f); if (fresh || typing) setTimeout(() => { inp.focus(); if (!fresh) inp.setSelectionRange(inp.value.length, inp.value.length); }, 0);
     }
     if (setMode === 'delete') {
       const others = list.filter(x => x.id !== cur);
@@ -1899,7 +1906,8 @@
     if (!m) { el2.textContent = 'Nothing received yet: press a pad or move a fader.'; return; }
     const [ago, b] = m, st = b[0] & 0xf0, ch = (b[0] & 0x0f) + 1;
     const what = st === 0x90 && b[2] ? `Note ${b[1]} (ch ${ch})` : st === 0x80 || st === 0x90 ? `Note ${b[1]} off` : st === 0xb0 ? `Fader/knob CC ${b[1]} = ${b[2]}` : `Message ${b.join(' ')}`;
-    el2.textContent = `Last from your controller: ${what} · ${ago < 1 ? 'just now' : Math.round(ago) + ' s ago'}`;
+    const t = `Last from your controller: ${what} · ${ago < 1 ? 'just now' : Math.round(ago) + ' s ago'}`;
+    if (el2.textContent !== t) el2.textContent = t; // polled 25 times a second: touch the page only on a change
     el2.classList.toggle('fresh', ago < 1);
   }
   function renderPads() {
@@ -1929,7 +1937,7 @@
   const placeDrawers = () => document.documentElement.style.setProperty('--bar-b', Math.round(document.querySelector('.bar').getBoundingClientRect().bottom) + 'px');
   window.addEventListener('resize', placeDrawers); placeDrawers();
   const drawers = { setBtn: '#setDrawer', songBtn: '#songDrawer', setupBtn: '#setupDrawer', checkSetBtn: '#checkDrawer' };
-  function openDrawer(id) { placeDrawers(); Object.values(drawers).forEach(d => { $(d).hidden = d !== id || !$(d).hidden; }); if (id === '#setupDrawer') invoke('app_state').then(refresh); if (id === '#setDrawer' && !$(id).hidden) { setMode = null; loadSets(); } if (id === '#checkDrawer' && !$(id).hidden) runCheck(); }
+  function openDrawer(id) { placeDrawers(); Object.values(drawers).forEach(d => { $(d).hidden = d !== id || !$(d).hidden; }); if (id === '#setupDrawer') invoke('app_state').then(refresh); if (id === '#setDrawer' && !$(id).hidden) { setMode = null; setDraft = null; loadSets(); } if (id === '#checkDrawer' && !$(id).hidden) runCheck(); }
   Object.entries(drawers).forEach(([b, d]) => { $('#' + b).onclick = () => openDrawer(d); });
   document.querySelectorAll('[data-close]').forEach(b => { b.onclick = () => { b.closest('.drawer').hidden = true; }; });
   const anyDrawer = () => Object.values(drawers).some(d => !$(d).hidden);
@@ -2046,7 +2054,8 @@
   let connWas = '', connHidden = '', connT = 0;
   function connShow(show) {
     const c = $('#conn'); clearTimeout(connT);
-    if (show) { if (c.hidden) { c.classList.remove('out'); c.hidden = false; } return; }
+    // (also cancels a fade-out in progress: left with .out it would sit invisible over the screen)
+    if (show) { c.classList.remove('out'); c.hidden = false; return; }
     if (c.hidden || c.classList.contains('out')) return;
     c.classList.add('out'); connT = setTimeout(() => { c.hidden = true; c.classList.remove('out'); }, 200);
   }
@@ -2059,7 +2068,7 @@
     const txt = msgs.join(' ');
     const sm = $('#stMidi'), so = $('#stOut');
     sm.classList.toggle('lost', !!s.midi_lost); so.classList.toggle('lost', !!s.audio_lost);
-    if (s.midi_lost && V && V.midi) sm.textContent = `MIDI: ${V.midi} (unplugged)`;
+    if (V && V.midi) { const mt = `MIDI: ${V.midi}${s.midi_lost ? ' (unplugged)' : ''}`; if (sm.textContent !== mt) sm.textContent = mt; }
     if (txt === connWas) return;
     connWas = txt;
     if (!txt) { connHidden = ''; connShow(false); return; }

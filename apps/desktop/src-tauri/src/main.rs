@@ -750,6 +750,11 @@ fn set_open(state: State<'_, AppState>, id: String) -> Result<AppView, String> {
     if state.core.playing() {
         return Err("Stop playback to open another set.".into());
     }
+    // A song loading in the background saves into the open set's store: let it finish first,
+    // or its settings could land in the set being opened.
+    if state.next.lock().unwrap_or_else(|e| e.into_inner()).loading.is_some() {
+        return Err("The next song is still loading. Try again in a few seconds.".into());
+    }
     let cfg = state.core.config_dir.clone();
     let target = sets::read(&cfg, &id).ok_or("That set couldn't be opened.")?;
     flush_saves(&state);
@@ -3585,6 +3590,7 @@ async fn analyze_song(app: AppHandle, state: State<'_, AppState>) -> Result<Anal
             f.arrangement = vec![];
         }
         f.markers_from = Some(if analysis.markers.is_empty() { "manual" } else { "guide" }.into());
+        f.guide_read = true; // kept on later loads, even when the Ableton set has sections
         if analysis.offset_ms.is_some() {
             f.grid_version = songfile::GRID_VERSION; // the guide reading already put bar 1 on the click
         }
@@ -4913,6 +4919,83 @@ mod tests {
         old.save(&folder).unwrap();
         let again = load(&folder, 48_000, 2).unwrap();
         check(&again);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// A 6/8 click in a song whose Ableton set was left on 4/4: the click decides, and
+    /// that holds on every later load (the set's 4/4 doesn't set it up again and wipe the
+    /// arrangement each time).
+    #[test]
+    fn a_click_meter_over_a_four_four_set_holds_and_keeps_the_arrangement() {
+        let root = std::env::temp_dir().join(format!("rig-68b-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let sr = 44_100u32;
+        let folder = root.join("Six Song-A-60bpm");
+        std::fs::create_dir_all(&folder).unwrap();
+        let len = (sr as f64 * 26.0) as usize;
+        let mut click = vec![0f32; len];
+        for k in 0..72 {
+            let s0 = (k as f64 / 3.0 * sr as f64) as usize;
+            let (f, a) = match k % 6 { 0 => (1760.0, 0.9), 3 => (1400.0, 0.7), _ => (1175.0, 0.5) };
+            for i in 0..1500 {
+                let tt = i as f32 / sr as f32;
+                click[s0 + i] += (std::f32::consts::TAU * f * tt).sin() * a * (-tt * 80.0).exp();
+            }
+        }
+        write_wav(&folder.join("Click.wav"), &click, sr);
+        write_wav(&folder.join("Keys.wav"), &(0..len).map(|i| (i as f32 * 0.03).sin() * 0.2).collect::<Vec<_>>(), sr);
+        let als = r#"<Ableton><LiveSet><Locators><Locators>
+              <Locator Id="0"><Time Value="12" /><Name Value="Verse" /></Locator>
+              <Locator Id="1"><Time Value="24" /><Name Value="Chorus" /></Locator>
+            </Locators></Locators>
+            <MasterTrack><DeviceChain><Mixer><Tempo><LomId Value="0" /><Manual Value="90" /></Tempo>
+            <TimeSignature><LomId Value="0" /><Manual Value="201" /></TimeSignature></Mixer></DeviceChain></MasterTrack></LiveSet></Ableton>"#;
+        std::fs::write(folder.join("MultiTrack.als"), als).unwrap();
+        let l = load(&folder, 48_000, 2).unwrap();
+        assert_eq!((l.file.beats_per_bar, l.file.meter_den), (6, 8), "the click's accents say 6/8");
+        let mut f = l.file.clone();
+        let b = |n: &str| songfile::Block { section: n.into(), muted: vec![], trims: vec![], note: String::new(), semis: 0, lift: 0.0 };
+        f.arrangement = vec![b("Chorus"), b("Verse"), b("Chorus")];
+        f.save(&folder).unwrap();
+        let again = load(&folder, 48_000, 2).unwrap();
+        assert_eq!((again.file.beats_per_bar, again.file.meter_den), (6, 8));
+        assert_eq!(again.file.arrangement, f.arrangement, "the arrangement survives the next load");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// Read guide on a song that has an Ableton set: the guide's sections (and the
+    /// arrangement built on them) stay on later loads. Songs set up from the guide before
+    /// Live 8 sets could be read are still set up again from the set.
+    #[test]
+    fn sections_from_read_guide_are_kept_over_the_ableton_set() {
+        let root = std::env::temp_dir().join(format!("rig-guideread-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let sr = 48_000u32;
+        let folder = root.join("Song-A-60bpm");
+        std::fs::create_dir_all(&folder).unwrap();
+        write_wav(&folder.join("Keys.wav"), &(0..sr as usize * 40).map(|i| (i as f32 * 0.03).sin() * 0.2).collect::<Vec<_>>(), sr);
+        std::fs::write(folder.join("MultiTrack.als"), r#"<Ableton><LiveSet><Locators><Locators>
+            <Locator Id="0"><Time Value="0" /><Name Value="Intro" /></Locator>
+            <Locator Id="1"><Time Value="16" /><Name Value="Verse" /></Locator>
+            </Locators></Locators><MasterTrack><DeviceChain><Mixer><Tempo><LomId Value="0" /><Manual Value="60" /></Tempo></Mixer></DeviceChain></MasterTrack></LiveSet></Ableton>"#).unwrap();
+        let l = load(&folder, sr, 2).unwrap();
+        let mk = |n: &str, bar: u32| songfile::Marker { name: n.into(), bar, at: None };
+        let b = |n: &str| songfile::Block { section: n.into(), muted: vec![], trims: vec![], note: String::new(), semis: 0, lift: 0.0 };
+        let mut f = l.file.clone();
+        f.markers = vec![mk("Count", 1), mk("Verse", 2), mk("Chorus", 6)];
+        f.markers_from = Some("guide".into());
+        f.arrangement = vec![b("Verse"), b("Chorus"), b("Chorus")];
+        f.guide_read = true; // as analyze_song sets it
+        f.save(&folder).unwrap();
+        let again = load(&folder, sr, 2).unwrap();
+        assert_eq!(again.file.markers_from.as_deref(), Some("guide"));
+        assert_eq!(again.file.markers, f.markers);
+        assert_eq!(again.file.arrangement, f.arrangement, "the arrangement survives");
+        // set up from the guide by an older version (no flag): set up from the set
+        f.guide_read = false;
+        f.save(&folder).unwrap();
+        let old = load(&folder, sr, 2).unwrap();
+        assert_eq!(old.file.markers_from.as_deref(), Some("ableton"));
         std::fs::remove_dir_all(&root).ok();
     }
 

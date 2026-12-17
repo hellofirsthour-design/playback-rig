@@ -100,7 +100,10 @@ pub fn copy_songs(config: &Path, from: &str, to: &str) -> Result<(), String> {
 
 pub fn delete(config: &Path, id: &str) -> Result<(), String> {
     let d = dir(config, id);
-    if !d.starts_with(root(config)) || id.is_empty() || id.contains("..") || id.contains('/') {
+    // Only a set's own id (letters, digits, - and _): never ".", "" or a path, which would
+    // point at the folder of every set.
+    let ok = !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+    if !ok || !d.starts_with(root(config)) || d == root(config) {
         return Err("That isn't a saved set.".into());
     }
     std::fs::remove_dir_all(d).map_err(|e| format!("Couldn't delete the set: {e}"))
@@ -109,6 +112,17 @@ pub fn delete(config: &Path, id: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deleting_a_set_never_touches_the_folder_of_all_sets() {
+        let cfg = std::env::temp_dir().join(format!("rig-setdel-{}", std::process::id()));
+        std::fs::create_dir_all(root(&cfg).join("keep")).unwrap();
+        for bad in [".", "", "..", "a/b", "./", " "] {
+            assert!(delete(&cfg, bad).is_err(), "{bad:?} refused");
+        }
+        assert!(root(&cfg).join("keep").exists());
+        std::fs::remove_dir_all(&cfg).ok();
+    }
 
     #[test]
     fn sets_save_list_copy_and_delete() {

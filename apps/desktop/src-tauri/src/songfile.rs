@@ -217,6 +217,10 @@ pub struct SongFile {
     /// the app could read a set's tempo changes get them read on the next load.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub tempo_from_set: bool,
+    /// The sections came from reading the guide (Song → Read guide) at a time when the
+    /// Ableton set could be read too: the guide's sections are kept, not replaced by the set's.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub guide_read: bool,
     /// Into the next song: stop, segue or crossfade, and the pad.
     #[serde(default)]
     pub transition: Transition,
@@ -549,6 +553,7 @@ impl SongFile {
                 setup: SETUP_VERSION,
                 grid_version: 0,
                 tempo_from_set: false,
+                guide_read: false,
                 transition: Transition::default(),
                 ending: None,
                 beat_times: vec![],
@@ -569,9 +574,11 @@ impl SongFile {
         }
         // Songs set up from the Ableton set before its time signature was read right
         // (a 6/8 song set up as 4/4) are set up again.
+        // (A set left on Live's default 4/4 doesn't count: the click's accents decide then,
+        // on load, and setting it up again would undo that on every load.)
         if sf.markers_from.as_deref() == Some("ableton") {
             if let Some((n, d)) = crate::als::find(folder).and_then(|p| crate::als::read(&p).ok()).and_then(|i| i.meter) {
-                if (n, d) != (sf.beats_per_bar, sf.meter_den) {
+                if (n, d) != (sf.beats_per_bar, sf.meter_den) && (n, d) != (4, 4) {
                     sf.markers_from = None;
                     sf.grid_version = 0;
                     sf.beat_times.clear();
@@ -580,7 +587,8 @@ impl SongFile {
         }
         // Songs set up from the guide because their Ableton set couldn't be read (Live 8
         // sets, before 0.21) are set up again from the set.
-        if sf.markers_from.as_deref() == Some("guide") {
+        // (Not songs whose guide was read by hand since: that's the choice made.)
+        if sf.markers_from.as_deref() == Some("guide") && !sf.guide_read {
             if crate::als::find(folder).and_then(|p| crate::als::read(&p).ok()).is_some_and(|i| !i.locators.is_empty()) {
                 sf.markers_from = None;
                 sf.grid_version = 0;
@@ -1212,6 +1220,7 @@ mod tests {
                 setup: SETUP_VERSION,
                 grid_version: 0,
                 tempo_from_set: false,
+                guide_read: false,
                 transition: Transition::default(),
                 ending: None,
                 beat_times: vec![],
@@ -1287,6 +1296,7 @@ mod tests {
             setup: SETUP_VERSION,
             grid_version: 0,
             tempo_from_set: false,
+            guide_read: false,
             transition: Transition::default(),
             ending: None,
             beat_times: vec![],
