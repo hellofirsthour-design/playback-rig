@@ -36,7 +36,13 @@
 
   /* ---------- helpers ---------- */
   let toastT = 0;
-  function toast(msg, ms = 4500) { const t = $('#toast'); t.textContent = msg; t.hidden = false; clearTimeout(toastT); toastT = setTimeout(() => { t.hidden = true; }, ms); }
+  function toast(msg, ms = 4500) {
+    const t = $('#toast'); t.textContent = msg; t.classList.remove('out'); t.hidden = false; clearTimeout(toastT);
+    toastT = setTimeout(() => { t.classList.add('out'); toastT = setTimeout(() => { t.hidden = true; t.classList.remove('out'); }, 180); }, ms);
+  }
+  // Replays an entrance animation on an element (CSS does the work; nothing runs while it sits still).
+  function enter(el, cls = 'enter') { if (!el) return; el.classList.remove(cls); void el.offsetWidth; el.classList.add(cls); }
+  document.addEventListener('animationend', e => { const c = e.target.classList; if (c && c.contains('enter')) c.remove('enter'); });
   const err = e => toast(String(e));
   const playing = () => !!(snap && snap.playing);
   const send = c => invoke('cmd', { c }).catch(err);
@@ -284,7 +290,9 @@
     if (document.activeElement && document.activeElement.closest && document.activeElement.closest('input,select,textarea')) document.activeElement.blur();
     try { localStorage.setItem('rig.page', pg); } catch (e) { /* storage off */ }
     document.body.classList.toggle('live-mode', pg === 'live');
+    const was = !$('#live').hidden;
     $('#live').hidden = pg !== 'live';
+    if (was !== (pg === 'live')) enter(pg === 'live' ? $('#live') : $('#arr'));
     document.querySelectorAll('#viewSeg button').forEach(b => b.classList.toggle('on', b.dataset.view === pg));
     if (pg === 'edit') requestAnimationFrame(() => window.dispatchEvent(new Event('resize')));
     tick();
@@ -424,11 +432,13 @@
   document.addEventListener('pointercancel', () => { rangeDrag = false; }, true);
   // A slider let go keeps no keyboard focus, so Space / N / R / V keep working.
   document.addEventListener('change', e => { if (e.target && e.target.type === 'range') e.target.blur(); }, true);
+  let tabShown = null;
   function renderLiveTab() {
     document.querySelectorAll('.vtabs [role=tab]').forEach(b => { const on = b.dataset.tab === liveTab; b.classList.toggle('on', on); b.setAttribute('aria-selected', on); });
     renderMaster();
     const box = $('#lvTab'); if (!box || box.querySelector('.vfader[data-drag]') || rangeDrag) return;
     box.innerHTML = '';
+    if (tabShown !== liveTab) { if (tabShown !== null) enter(box); tabShown = liveTab; } // only a tab change animates, never a redraw
     if (liveTab === 'mix') {
       if (V.song) {
         const h = el('div', 'mixhead');
@@ -1557,7 +1567,7 @@
   /* ---------- status bar ---------- */
   function renderStatus() {
     $('#stOut').textContent = V.output ? `${V.output.name} · ${V.output.channels} outs · ${(V.output.sample_rate / 1000).toFixed(1)} kHz` : 'No audio output';
-    $('#stMidi').textContent = V.midi ? `MIDI: ${V.midi}` : 'No MIDI controller';
+    $('#stMidi').textContent = V.midi ? `MIDI: ${V.midi}${$('#stMidi').classList.contains('lost') ? ' (unplugged)' : ''}` : 'No MIDI controller';
     $('#followBtn').classList.toggle('on', zoom.follow);
   }
   function showTask(text, p) { $('#stTask').hidden = false; $('#stTaskText').textContent = text; $('#stTaskBar').style.width = Math.round(p * 100) + '%'; }
@@ -2026,16 +2036,34 @@
   T.event.listen('midi-learned', () => { learnWait = null; refresh().then(() => toast('Control assigned.')); });
   T.event.listen('audio-error', e => toast('Audio problem: ' + e.payload));
   // Unplugged and plugged back in: the app reconnects by itself.
-  let connWas = '';
+  // The banner drops in when something is unplugged, then gets out of the way: × hides it, a lost
+  // controller hides by itself after 10 s, and the bottom bar keeps saying so (click it to see the banner again).
+  let connWas = '', connHidden = '', connT = 0;
+  function connShow(show) {
+    const c = $('#conn'); clearTimeout(connT);
+    if (show) { if (c.hidden) { c.classList.remove('out'); c.hidden = false; } return; }
+    if (c.hidden || c.classList.contains('out')) return;
+    c.classList.add('out'); connT = setTimeout(() => { c.hidden = true; c.classList.remove('out'); }, 200);
+  }
+  function hideConn() { connHidden = connWas; connShow(false); }
+  $('#connX').onclick = hideConn;
   function renderConn(s) {
     const msgs = [];
-    if (s.audio_lost) msgs.push(`Audio interface disconnected${V && V.output ? '' : ''}. Your set is still loaded; plug it back in and it reconnects by itself.`);
+    if (s.audio_lost) msgs.push(`Audio interface disconnected. Your set is still loaded; plug it back in and it reconnects by itself.`);
     if (s.midi_lost) msgs.push(`MIDI controller${V && V.midi ? ' (' + V.midi + ')' : ''} disconnected. It reconnects when plugged back in; use the Live page Mixer meanwhile.`);
     const txt = msgs.join(' ');
+    const sm = $('#stMidi'), so = $('#stOut');
+    sm.classList.toggle('lost', !!s.midi_lost); so.classList.toggle('lost', !!s.audio_lost);
+    if (s.midi_lost && V && V.midi) sm.textContent = `MIDI: ${V.midi} (unplugged)`;
     if (txt === connWas) return;
     connWas = txt;
-    $('#conn').hidden = !txt; $('#conn').textContent = txt;
+    if (!txt) { connHidden = ''; connShow(false); return; }
+    $('#connText').textContent = txt;
+    if (txt === connHidden) return;
+    connShow(true);
+    if (!s.audio_lost) connT = setTimeout(hideConn, 10000);
   }
+  ['#stMidi', '#stOut'].forEach(id => { $(id).onclick = () => { if ($(id).classList.contains('lost') && connWas) { connHidden = ''; connShow(true); } }; });
   T.event.listen('connection', e => {
     if (e.payload === 'audio-back') { toast('Audio interface reconnected. Press play to carry on.'); songKey = null; refresh(); }
     else if (e.payload === 'midi-back') toast('MIDI controller reconnected.');

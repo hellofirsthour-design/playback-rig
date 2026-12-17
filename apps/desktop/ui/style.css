@@ -380,7 +380,12 @@ body.live-mode .bar .lcd { display: none }
 .blk .noteedit { position: relative; width: 100%; font: 12px var(--f-ui); background: var(--bg); border: 1px solid var(--cue); border-radius: 5px; padding: 2px 5px }
 .ltile .tnote { display: block; font: italic 11px var(--f-ui); color: var(--cue); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; margin-top: 2px }
 /* Disconnected banner: shows on both pages, under the top bar */
-.conn { position: fixed; left: 0; right: 0; top: var(--bar-b, 64px); z-index: 60; background: #5a1717; color: #ffd9d9; border-bottom: 1px solid #a33; padding: 8px 16px; font-weight: 700; font-size: 14px }
+.conn { position: fixed; left: 12px; right: 12px; top: calc(var(--bar-b, 64px) + 8px); z-index: 60; display: flex; align-items: center; gap: 12px; background: #5a1717; color: #ffd9d9; border: 1px solid #a33; border-radius: 10px; padding: 8px 8px 8px 16px; font-weight: 700; font-size: 14px; box-shadow: 0 10px 30px rgba(0,0,0,.45) }
+.conn #connText { flex: 1 }
+.connx { flex: none; width: 30px; height: 30px; border-radius: 7px; border: 1px solid #a33; background: rgba(0,0,0,.2); color: #ffd9d9; font: 700 18px/1 var(--f-ui); cursor: pointer; transition: background-color .12s }
+.connx:hover { background: rgba(0,0,0,.4) }
+.status .lost { color: #ff9b94; cursor: pointer }
+.status .lost::before { content: ""; display: inline-block; width: 7px; height: 7px; border-radius: 50%; background: #e5534b; margin-right: 6px; vertical-align: 1px }
 .mixhead { display: flex; align-items: center; gap: 10px; margin-bottom: 10px; font-size: 12px; color: var(--muted) }
 .mixhead .btn { padding: 4px 10px; font-size: 12px }
 
@@ -758,3 +763,43 @@ body.live-mode .bar .lcd { display: none }
 #lvSetName { overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
 .midilast { font-family: var(--f-mono); font-size: 12px }
 .midilast.fresh { color: var(--play) }
+
+/* ---------- motion ----------
+   Short, compositor-only (opacity + transform) so it costs nothing while the audio plays.
+   Things animate when they appear or change; nothing loops except the cue lights above. */
+:root { --ease-out: cubic-bezier(.2, .8, .2, 1); --t-fast: .14s; --t-med: .22s }
+@keyframes fadeUp { from { opacity: 0; transform: translateY(6px) } to { opacity: 1; transform: none } }
+@keyframes fadeIn { from { opacity: 0 } to { opacity: 1 } }
+@keyframes dropIn { from { opacity: 0; transform: translateY(-12px) } to { opacity: 1; transform: none } }
+@keyframes liftOut { to { opacity: 0; transform: translateY(-10px) } }
+@keyframes popIn { from { opacity: 0; transform: translateY(4px) scale(.97) } to { opacity: 1; transform: none } }
+@keyframes slideL { from { opacity: 0; transform: translateX(-24px) } to { opacity: 1; transform: none } }
+@keyframes slideR { from { opacity: 0; transform: translateX(24px) } to { opacity: 1; transform: none } }
+@keyframes toastIn { from { opacity: 0; transform: translate(-50%, 10px) scale(.98) } to { opacity: 1; transform: translate(-50%, 0) } }
+@keyframes toastOut { to { opacity: 0; transform: translate(-50%, 6px) } }
+
+.conn:not([hidden]) { animation: dropIn var(--t-med) var(--ease-out) }
+.conn.out { animation: liftOut .2s ease-in forwards }
+.toast:not([hidden]) { animation: toastIn var(--t-med) var(--ease-out) }
+.toast.out { animation: toastOut .18s ease-in forwards }
+.drawer.left:not([hidden]) { animation: slideL var(--t-med) var(--ease-out) }
+.drawer.right:not([hidden]) { animation: slideR var(--t-med) var(--ease-out) }
+.modal:not([hidden]) { animation: fadeIn var(--t-fast) ease-out }
+.modal:not([hidden]) > * { animation: popIn var(--t-med) var(--ease-out) }
+.keypop, .proposal:not([hidden]), .nextsong:not([hidden]) { animation: popIn var(--t-med) var(--ease-out) }
+#live.enter, #arr.enter { animation: fadeIn var(--t-med) ease-out }
+#lvTab.enter { animation: fadeUp var(--t-med) var(--ease-out) }
+
+/* state changes glide instead of snapping */
+.blk, .ltile { transition: background-color var(--t-med), border-color var(--t-med), box-shadow var(--t-med), opacity .3s }
+.ltile:hover { filter: brightness(1.08) }
+.ltile:active { transform: translateY(1px) }
+.lset li { transition: background-color var(--t-med), box-shadow var(--t-med), color var(--t-med) }
+.vtabs [role=tab] { transition: background-color var(--t-fast), border-color var(--t-fast), color var(--t-fast), box-shadow var(--t-med) }
+.pageswitch button { transition: background-color var(--t-med), color var(--t-med), box-shadow var(--t-med) }
+.pbar i { transition: width .3s linear }
+
+@media (prefers-reduced-motion: reduce) {
+  .conn, .conn.out, .toast, .toast.out, .drawer, .modal, .modal > *, .keypop, .proposal, .nextsong, #live, #arr, #lvTab { animation-duration: 1ms !important }
+  .blk, .ltile, .lset li, .vtabs [role=tab], .pageswitch button, .pbar i { transition: none }
+}
