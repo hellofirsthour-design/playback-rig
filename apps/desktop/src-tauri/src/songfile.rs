@@ -827,6 +827,15 @@ impl SongFile {
         self.bpm / self.play_bpm()
     }
 
+    /// Moves the whole beat grid later by `d` seconds of the recording (earlier if
+    /// negative). Sections keep their bars, so they move with it.
+    pub fn shift_grid(&mut self, d: f64) {
+        self.offset_ms += d * 1000.0;
+        for t in self.beat_times.iter_mut() {
+            *t += d;
+        }
+    }
+
     pub fn save(&self, folder: &Path) -> Result<(), String> {
         let text = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
         safe_write(&Self::path(folder), &text).map_err(|e| format!("Couldn't save {FILE_NAME}: {e}"))
@@ -879,6 +888,13 @@ impl SongFile {
             .collect();
         marks.sort_by_key(|m| m.1);
         marks.dedup_by_key(|m| m.1);
+        // A few ms of lead-in before bar 1 (an .m4a decoder's silence) isn't a section:
+        // the first section starts with the file.
+        if let Some(m) = marks.first_mut() {
+            if (m.1 as f64) < 0.1 * sample_rate as f64 {
+                m.1 = 0;
+            }
+        }
         // Audio before the first section: the count-in (a bar or more) or a pickup.
         let lead = if marks.first().map_or(true, |m| m.1 > 0) {
             let first = marks.first().map_or(length, |m| m.1);

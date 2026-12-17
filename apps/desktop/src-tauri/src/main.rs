@@ -1493,6 +1493,17 @@ fn load(folder: &Path, sample_rate: u32, channels: usize) -> Result<Loaded, Stri
         file.grid_version = songfile::GRID_VERSION;
         let _ = file.save(folder);
     }
+    // Every song, every load: the bar lines sit on the click you hear. However the grid
+    // was found (Ableton set, guide, by hand), if the click plays a steady few ms off it
+    // (an .m4a decoder's lead-in, a set whose clips start late), the grid moves onto it.
+    if let Some(i) = file.stems.iter().position(|s| songfile::is_click(&s.name)) {
+        if let Some(d) = guide::click_drift(&guide::to_mono(&stems[i]), sample_rate, &guide::Grid::of(&file)) {
+            if d.abs() > 0.002 {
+                file.shift_grid(d / file.stretch());
+                let _ = file.save(folder);
+            }
+        }
+    }
     let (mut song, arr) = file.build(sample_rate, length)?;
     cut_guide(&mut song, &file, &stems, sample_rate);
     let peaks = std::thread::scope(|s| {
@@ -4319,6 +4330,10 @@ mod tests {
         let l = load(&folder, sr, 2).unwrap();
         let info = als::find(&folder).and_then(|p| als::read(&p).ok());
         eprintln!("meter {}/{} bpm {} (felt {}), grid beats {}, from {:?}", l.file.beats_per_bar, l.file.meter_den, l.file.bpm, l.file.bpm / l.file.felt_per_beat(), l.file.beat_times.len(), l.file.markers_from);
+        if let Some(c) = l.file.stems.iter().find(|s| songfile::is_click(&s.name)) {
+            let x = guide::to_mono(&decode::decode(&folder.join(&c.file), sr).unwrap());
+            eprintln!("click vs grid after load (app's decoder): {:?} ms", guide::click_drift(&x, sr, &guide::Grid::of(&l.file)).map(|d| (d * 10000.0).round() / 10.0));
+        }
         let locs: Vec<(String, f64)> = info.map(|i| i.locators.iter().map(|(b, n)| (n.clone(), i.audio_sec(*b))).collect()).unwrap_or_default();
         for (k, sec) in l.song.sections.iter().enumerate() {
             let t = sec.start as f64 / sr as f64;
@@ -4778,6 +4793,52 @@ mod tests {
         assert_eq!(fixed.file.tempo_changes(), vec![(1, 70.0), (9, 84.0)], "old song picks up the tempo change");
         assert_eq!(fixed.file.markers, f.markers, "sections keep their bars");
         assert!(fixed.file.tempo_from_set);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn the_bar_lines_land_on_the_click_you_hear_even_when_the_set_says_otherwise() {
+        // Mary Did You Know: a Live 8 set, clips not warped, 90 then slowing at the end;
+        // the click as the app hears it starts 60 ms after the set's time 0 (an .m4a's lead-in).
+        let root = std::env::temp_dir().join(format!("rig-drift-{}", std::process::id()));
+        let folder = root.join("Mary-Em-90.00bpm");
+        std::fs::create_dir_all(&folder).unwrap();
+        let sr = 48_000u32;
+        let tempo = |b: usize| if b < 48 { 90.0 } else { 90.0 - (b - 48) as f64 * 5.0 };
+        let bt: Vec<f64> = (0..=60).scan(0.0, |t, k| { let v = *t; *t += 60.0 / tempo(k); Some(v) }).collect();
+        let lead = 0.06;
+        let len = ((bt[60] + 2.0) * sr as f64) as usize;
+        let mut click = vec![0f32; len];
+        for (k, &t0) in bt.iter().enumerate().take(60) {
+            let s0 = ((t0 + lead) * sr as f64) as usize;
+            let a = if k % 4 == 0 { 0.9 } else { 0.55 };
+            for i in 0..1500 { let tt = i as f32 / sr as f32; click[s0 + i] += (std::f32::consts::TAU * 1500.0 * tt).sin() * a * (-tt * 80.0).exp(); }
+        }
+        write_wav(&folder.join("Click Track.wav"), &click, sr);
+        write_wav(&folder.join("Keys.wav"), &(0..len).map(|i| (i as f32 * 0.03).sin() * 0.2).collect::<Vec<_>>(), sr);
+        let mut ev = String::from(r#"<FloatEvent Time="-63072000" Value="90" />"#);
+        for b in 48..60 { ev += &format!(r#"<FloatEvent Time="{b}" Value="{}" /><FloatEvent Time="{b}" Value="{}" />"#, tempo(b - 1), tempo(b)); }
+        let als = format!(r#"<Ableton><LiveSet><Tracks><AudioTrack><DeviceChain>
+            <AudioClip Time="0"><LoopStart Value="0" /><StartRelative Value="0" /><IsWarped Value="false" />
+            <WarpMarkers><WarpMarker SecTime="0" BeatTime="0" /><WarpMarker SecTime="0.02976190476190476" BeatTime="0.03125" /></WarpMarkers></AudioClip>
+            </DeviceChain></AudioTrack></Tracks>
+            <Locators><Locators><Locator><Time Value="0" /><Name Value="Intro" /></Locator><Locator><Time Value="16" /><Name Value="Verse" /></Locator><Locator><Time Value="48" /><Name Value="Ending" /></Locator></Locators></Locators>
+            <MasterTrack><DeviceChain><Mixer><Tempo><LomId Value="0" /><ArrangerAutomation><Events>{ev}</Events></ArrangerAutomation></Tempo>
+            <TimeSignature><LomId Value="0" /><ArrangerAutomation><Events><EnumEvent Time="-63072000" Value="201" /></Events></ArrangerAutomation></TimeSignature></Mixer></DeviceChain></MasterTrack></LiveSet></Ableton>"#);
+        std::fs::write(folder.join("MultiTrack.als"), als).unwrap();
+
+        let l = load(&folder, sr, 2).unwrap();
+        let f = &l.file;
+        assert!(f.tempo_from_set && !f.beat_times.is_empty(), "the slowdown is read from the set");
+        for k in 1..58 {
+            let e = (f.beat_times[k] - (bt[k] + lead)).abs();
+            assert!(e < 0.002, "beat {k} is {:.1} ms off the click", e * 1000.0);
+        }
+        let m: Vec<(&str, u32)> = f.markers.iter().map(|m| (m.name.as_str(), m.bar)).collect();
+        assert_eq!(m, [("Intro", 1), ("Verse", 5), ("Ending", 13)]);
+        // Loaded again: already on the click, nothing moves.
+        let again = load(&folder, sr, 2).unwrap();
+        assert!((again.file.offset_ms - f.offset_ms).abs() < 0.01);
         std::fs::remove_dir_all(&root).ok();
     }
 

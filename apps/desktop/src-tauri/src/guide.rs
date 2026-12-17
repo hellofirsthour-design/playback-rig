@@ -572,6 +572,46 @@ pub fn snap_grid_to_click(f: &mut crate::songfile::SongFile, x: &[f32], sr: u32)
     true
 }
 
+/// How far the click you hear sits from the song's beats, in seconds as it plays
+/// (+ = the click is later than the grid). Every beat with a click on it counts, so a
+/// tempo map is checked beat by beat. None when the click doesn't clearly agree on one
+/// distance: too few clicks on beats, or clicks scattered around them.
+pub fn click_drift(x: &[f32], sr: u32, grid: &Grid) -> Option<f64> {
+    let on = onsets(x, sr);
+    if on.len() < 16 {
+        return None;
+    }
+    let (first, last) = (on[0].t, on[on.len() - 1].t);
+    let (mut d, mut beats) = (vec![], 0usize);
+    let mut b = 0.0f64;
+    while b < 100_000.0 {
+        let t = grid.time_of(b);
+        if t > last + 0.05 {
+            break;
+        }
+        b += 1.0;
+        if t < first - 0.05 {
+            continue;
+        }
+        beats += 1;
+        let w = 0.2 * (grid.time_of(b) - t).abs(); // a fifth of a beat: never the next 1/8 or 1/16
+        let i = on.partition_point(|o| o.t < t);
+        let near = [i.checked_sub(1), Some(i)].into_iter().flatten().filter_map(|j| on.get(j)).map(|o| o.t - t).min_by(|a, b| a.abs().partial_cmp(&b.abs()).unwrap());
+        if let Some(e) = near.filter(|e| e.abs() < w) {
+            d.push(e);
+        }
+    }
+    // Most beats must have their click; the distances must agree (within 4 ms).
+    if d.len() < 16 || d.len() * 10 < beats * 7 {
+        return None;
+    }
+    d.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let med = d[d.len() / 2];
+    let mut dev: Vec<f64> = d.iter().map(|e| (e - med).abs()).collect();
+    dev.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    (dev[dev.len() / 2] < 0.004).then_some(med)
+}
+
 /// Where the guide says sections start, without needing to understand the words: each
 /// "call" (a cue, plus any count after it) is followed by its section on the next
 /// downbeat. Bursts of speech less than ~3/4 of a bar apart belong to the same call.
@@ -784,6 +824,26 @@ pub fn analyze(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_click_drift_is_measured_beat_by_beat_even_through_a_ritardando() {
+        let sr = 48_000;
+        // 40 beats at 90, then slowing to 45: a tempo map, clicks on eighths, 60 ms late.
+        let mut bt = vec![0.0f64];
+        for k in 0..60 { let bpm = if k < 40 { 90.0 } else { 90.0 - (k - 40) as f64 * 2.25 }; let t = bt[bt.len() - 1] + 60.0 / bpm; bt.push(t); }
+        let len = ((bt[bt.len() - 1] + 2.0) * sr as f64) as usize;
+        let mut x = vec![0f32; len];
+        let mut put = |t: f64, a: f32| { let s0 = (t * sr as f64) as usize; for i in 0..600 { x[s0 + i] += (i as f32 * 0.25).sin() * a * (-(i as f32) / 120.0).exp(); } };
+        for w in bt.windows(2) { put(w[0] + 0.06, 0.9); put((w[0] + w[1]) / 2.0 + 0.06, 0.5); }
+        let grid = Grid { beats: bt.clone(), offset: 0.0, beat: 60.0 / 90.0, bpb: 4 };
+        let d = click_drift(&x, sr, &grid).expect("measured");
+        assert!((d - 0.06).abs() < 0.0015, "drift {d}");
+        // on the beat: about nothing
+        let on = Grid { beats: bt.iter().map(|t| t + 0.06).collect(), ..grid.clone() };
+        assert!(click_drift(&x, sr, &on).unwrap().abs() < 0.0015);
+        // no click: nothing to say
+        assert_eq!(click_drift(&vec![0f32; len], sr, &grid), None);
+    }
+
     use super::*;
 
     fn click_track(sr: u32, bpm: f64, start: f64, beats: usize, accent: bool) -> Vec<f32> {
