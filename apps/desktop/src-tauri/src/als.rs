@@ -169,7 +169,8 @@ fn num(text: &str, re: &str) -> Option<f64> {
 pub fn parse(xml: &str) -> AlsInfo {
     // Tempo and meter live on the master track. (Every track's mixer also has a
     // Tempo entry, so searching the whole file picks up the wrong one.)
-    let master = section(xml, "<MasterTrack>", "</MasterTrack>").unwrap_or(xml);
+    // Live 12 renamed the master track "MainTrack".
+    let master = section(xml, "<MasterTrack>", "</MasterTrack>").or_else(|| section(xml, "<MainTrack>", "</MainTrack>")).unwrap_or(xml);
     let bpm = num(master, r#"(?s)<Tempo>.*?<Manual Value="([0-9.eE+]+)""#).filter(|b| (20.0..=400.0).contains(b));
     // Live encodes the meter as numerator-1 + 99*log2(denominator): 4/4 = 201, 6/8 = 302.
     // The song's meter is the time signature automation at the start of the song if the
@@ -370,6 +371,31 @@ mod tests {
         // 3/4 (2 + 99*2 = 200) still reads as before
         let c = parse(r#"<MasterTrack><TimeSignature><Manual Value="200" /></TimeSignature></MasterTrack>"#);
         assert_eq!(c.meter, Some((3, 4)));
+    }
+
+    #[test]
+    fn a_live_12_set_reads_the_main_tracks_tempo_changes_not_a_tracks() {
+        // Live 12 calls the master track MainTrack, and every audio track's mixer has its
+        // own Tempo entry earlier in the file: the song's tempo is the MainTrack's.
+        let xml = r#"<Ableton><LiveSet><Tracks><AudioTrack><DeviceChain><Mixer>
+              <Tempo><LomId Value="0" /><Manual Value="120" /><AutomationTarget Id="5"><LockEnvelope Value="0" /></AutomationTarget></Tempo>
+            </Mixer></DeviceChain></AudioTrack></Tracks>
+            <MainTrack><AutomationEnvelopes><Envelopes>
+              <AutomationEnvelope Id="0"><EnvelopeTarget><PointeeId Value="11" /></EnvelopeTarget><Automation><Events>
+                <FloatEvent Id="1" Time="-63072000" Value="90" />
+                <FloatEvent Id="2" Time="128" Value="90" />
+                <FloatEvent Id="3" Time="128" Value="96" />
+              </Events></Automation></AutomationEnvelope>
+            </Envelopes></AutomationEnvelopes>
+            <DeviceChain><Mixer>
+              <Tempo><LomId Value="0" /><Manual Value="90" /><AutomationTarget Id="11"><LockEnvelope Value="0" /></AutomationTarget></Tempo>
+              <TimeSignature><LomId Value="0" /><Manual Value="201" /></TimeSignature>
+            </Mixer></DeviceChain></MainTrack></LiveSet></Ableton>"#;
+        let a = parse(xml);
+        assert_eq!(a.bpm, Some(90.0));
+        assert_eq!(a.tempo_points, vec![(0.0, 90.0), (128.0, 90.0), (128.0, 96.0)]);
+        assert!(a.tempo_varies());
+        assert_eq!(a.meter, Some((4, 4)));
     }
 
     #[test]

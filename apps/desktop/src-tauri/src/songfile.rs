@@ -213,6 +213,10 @@ pub struct SongFile {
     /// get the grid lined up again on load; markers keep their bars.
     #[serde(default)]
     pub grid_version: u32,
+    /// The beat grid came from the Ableton set's tempo automation. Songs set up before
+    /// the app could read a set's tempo changes get them read on the next load.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub tempo_from_set: bool,
     /// Into the next song: stop, segue or crossfade, and the pad.
     #[serde(default)]
     pub transition: Transition,
@@ -544,6 +548,7 @@ impl SongFile {
                 target_bpm: None,
                 setup: SETUP_VERSION,
                 grid_version: 0,
+                tempo_from_set: false,
                 transition: Transition::default(),
                 ending: None,
                 beat_times: vec![],
@@ -578,6 +583,15 @@ impl SongFile {
         if sf.markers_from.as_deref() == Some("guide") {
             if crate::als::find(folder).and_then(|p| crate::als::read(&p).ok()).is_some_and(|i| !i.locators.is_empty()) {
                 sf.markers_from = None;
+                sf.grid_version = 0;
+                sf.beat_times.clear();
+            }
+        }
+        // Songs set up from the Ableton set before its tempo changes could be read (Live 8
+        // sets before 0.21, Live 12 sets before 0.21.3) play at one steady tempo: their
+        // grid is read again from the set's tempo automation. Sections keep their bars.
+        if sf.markers_from.as_deref() == Some("ableton") && !sf.tempo_from_set {
+            if crate::als::find(folder).and_then(|p| crate::als::read(&p).ok()).is_some_and(|i| i.tempo_varies()) {
                 sf.grid_version = 0;
                 sf.beat_times.clear();
             }
@@ -1181,6 +1195,7 @@ mod tests {
                 target_bpm: None,
                 setup: SETUP_VERSION,
                 grid_version: 0,
+                tempo_from_set: false,
                 transition: Transition::default(),
                 ending: None,
                 beat_times: vec![],
@@ -1255,6 +1270,7 @@ mod tests {
             target_bpm: None,
             setup: SETUP_VERSION,
             grid_version: 0,
+            tempo_from_set: false,
             transition: Transition::default(),
             ending: None,
             beat_times: vec![],

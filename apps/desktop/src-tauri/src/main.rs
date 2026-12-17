@@ -1433,6 +1433,7 @@ fn load(folder: &Path, sample_rate: u32, channels: usize) -> Result<Loaded, Stri
             if let Some(g) = info.beat_grid(file.bpm, file.offset_ms / 1000.0, len) {
                 file.set_beat_grid(g);
             }
+            file.tempo_from_set = true; // read once; not again on every load
         } else if let Some(i) = file.stems.iter().position(|s| songfile::is_click(&s.name)) {
             let click = guide::to_mono(&stems[i]);
             // A song still on the 4/4 default whose click accents say 6/8 or 3/4 (and the
@@ -4766,6 +4767,17 @@ mod tests {
         assert_eq!(again.file.markers, f.markers);
         assert_eq!(again.file.beat_times.len(), f.beat_times.len());
         assert!(again.file.beat_times.iter().zip(&f.beat_times).all(|(a, b)| (a - b).abs() < 1e-9), "saved and read back (to the last decimal)");
+        // A song set up before the app could read this set's tempo changes: one steady
+        // tempo, grid already "done". The next load reads the tempo changes from the set.
+        let mut old = again.file.clone();
+        old.tempo_from_set = false;
+        old.beat_times.clear();
+        old.grid_version = songfile::GRID_VERSION;
+        old.save(&folder).unwrap();
+        let fixed = load(&folder, 48_000, 2).unwrap();
+        assert_eq!(fixed.file.tempo_changes(), vec![(1, 70.0), (9, 84.0)], "old song picks up the tempo change");
+        assert_eq!(fixed.file.markers, f.markers, "sections keep their bars");
+        assert!(fixed.file.tempo_from_set);
         std::fs::remove_dir_all(&root).ok();
     }
 
