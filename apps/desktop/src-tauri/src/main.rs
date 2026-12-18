@@ -869,6 +869,52 @@ fn fader(v: f32) -> f32 {
 }
 
 /// A bus's level and mute as heard now: the song's own mix, else the default mix.
+/// Every bar line (seconds in the source audio) for a song whose tempo or meter changes;
+/// empty for one steady tempo and meter (the screen works those out itself). Inside each
+/// section the bars start from that section's shift, the way the engine counts them, so a
+/// 6/8 bar in a 12/8 song moves every later bar line instead of leaving sections a beat
+/// off the grid (O Come All Ye Faithful, 0.21.8).
+fn song_downbeats(song: &Song, length: u64, sr: f64) -> Vec<f64> {
+    let shifted = song.bar_shifts.iter().any(|x| x.is_finite() && *x != 0.0);
+    if song.beat_frames.is_empty() && !shifted {
+        return vec![];
+    }
+    let bpb = song.beats_per_bar.max(1) as f64;
+    let last = song.beat_pos(length as f64);
+    let mut order: Vec<usize> = (0..song.sections.len()).collect();
+    order.sort_by_key(|&k| song.sections[k].start);
+    // (first beat, shift) for each stretch of the song; before the first section, no shift.
+    let mut spans: Vec<(f64, f64, Option<u64>)> = vec![(f64::NEG_INFINITY, 0.0, None)];
+    for &k in &order {
+        let at = song.sections[k].start;
+        spans.push((song.beat_pos(at as f64), song.bar_shift(k), Some(at)));
+    }
+    let mut out: Vec<f64> = vec![];
+    for (i, &(from, shift, at)) in spans.iter().enumerate() {
+        let from = from.max(0.0);
+        let to = spans.get(i + 1).map_or(last + 1e-6, |n| n.0);
+        // The first bar line at or after `from` on this stretch's grid.
+        let mut b = ((from - shift - 0.05) / bpb).ceil() * bpb + shift;
+        while b < to - 0.05 && b <= last + 1e-6 {
+            // Less than half a bar left before the next section: that's one long bar (the
+            // guide counts "1 2 3 4 5"), not a short bar of its own.
+            if i + 1 < spans.len() && to - b < bpb / 2.0 - 0.05 && b > from + 0.05 {
+                break;
+            }
+            // A section that starts on a bar: the line sits exactly where the section does.
+            let t = match at {
+                Some(f) if (b - from).abs() < 0.05 => f as f64 / sr,
+                _ => (song.beat_frame(b) / sr * 1000.0).round() / 1000.0,
+            };
+            if out.last().map_or(true, |&p| t - p > 1e-4) {
+                out.push(t);
+            }
+            b += bpb;
+        }
+    }
+    out
+}
+
 fn bus_level(s: &Settings, song: Option<&Loaded>, id: &str) -> (f32, bool) {
     let def = s.bus_list.iter().find(|b| b.id == id).map_or((1.0, false), |b| (b.gain, b.muted));
     let (g, m) = song.and_then(|l| l.file.bus_mix.get(id)).map_or(def, |l| (l.gain, l.muted));
@@ -2018,17 +2064,8 @@ impl SongView {
         let bar = l.song.frames_per_bar();
         let bpb = l.song.beats_per_bar.max(1) as f64;
         let sr = l.sample_rate as f64;
-        // Songs whose tempo changes: every downbeat, so the ruler follows the tempo.
-        let downbeats: Vec<f64> = if l.song.beat_frames.is_empty() {
-            vec![]
-        } else {
-            let last = l.song.beat_pos(l.length as f64);
-            (0..)
-                .map(|k| k as f64 * bpb)
-                .take_while(|&b| b <= last)
-                .map(|b| (l.song.beat_frame(b) / sr * 1000.0).round() / 1000.0)
-                .collect()
-        };
+        // Songs whose tempo or meter changes: every downbeat, so the ruler follows them.
+        let downbeats = song_downbeats(&l.song, l.length, sr);
         SongView {
             folder: l.folder.display().to_string(),
             name: l.file.name.clone(),
@@ -4334,6 +4371,22 @@ mod tests {
 
     /// Sets up a real song and prints its sections against its Ableton set: RIG_SONG=<folder>.
     #[test]
+    fn a_five_beat_bar_moves_every_later_bar_line_onto_the_sections() {
+        use rig_engine::Section;
+        // O Come All Ye Faithful: Chorus 1 ends with a bar of 5 (a 6/8 and a 9/8 in the
+        // Ableton set), so the Turnaround and everything after start a beat past the
+        // regular grid. The bar lines must follow, not stay on the regular grid.
+        let mut song = Song { name: "T".into(), sample_rate: 1000, bpm: 60.0, beats_per_bar: 4, offset: 0, length: 20000, sections: vec![], stems: vec![], guide_stem: None, calls: vec![], beat_frames: vec![], bar_shifts: vec![] };
+        song.sections.push(Section { name: "Chorus".into(), start: 0, end: 9000 });
+        song.sections.push(Section { name: "Turnaround".into(), start: 9000, end: 20000 });
+        song.bar_shifts = vec![0.0, 1.0];
+        assert_eq!(song_downbeats(&song, song.length, 1000.0), vec![0.0, 4.0, 9.0, 13.0, 17.0], "a bar of 5, then bars from the Turnaround");
+        // A song with one meter and tempo leaves the bar lines to the screen.
+        song.bar_shifts = vec![0.0, 0.0];
+        assert!(song_downbeats(&song, song.length, 1000.0).is_empty());
+    }
+
+    #[test]
     #[ignore]
     fn print_song_setup() {
         let folder = std::path::PathBuf::from(std::env::var("RIG_SONG").unwrap());
@@ -4350,6 +4403,11 @@ mod tests {
             let t = sec.start as f64 / sr as f64;
             let near = locs.iter().min_by(|a, b| (a.1 - t).abs().partial_cmp(&(b.1 - t).abs()).unwrap());
             eprintln!("{:>2} {:<14} {:>8.3}s shift {:>4}  ableton {:?}", k, sec.name, t, l.song.bar_shift(k), near.map(|(n, s)| (n.clone(), (s * 1000.0).round() / 1000.0)));
+            let db = song_downbeats(&l.song, l.length, l.sample_rate as f64);
+            if !db.is_empty() {
+                let on = db.iter().any(|d| (d - t).abs() < 0.002);
+                eprintln!("      bar line at the section start: {on}");
+            }
         }
     }
 
