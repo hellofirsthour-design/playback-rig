@@ -1996,6 +1996,8 @@ struct BlockView {
     /// Beats cut off the section's start and end for this block, and the same in seconds.
     cut: [f64; 2],
     cut_secs: [f64; 2],
+    /// What the guide calls before this block (see songfile::Block::guide).
+    guide: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -2115,6 +2117,11 @@ impl SongView {
                         let bp = |f: u64| l.song.beat_pos(f as f64);
                         let r = |x: f64| (x * 1000.0).round() / 1000.0;
                         [r(bp(a) - bp(sec.start)), r(bp(sec.end) - bp(a + n))]
+                    },
+                    guide: match it.call {
+                        rig_engine::GuideCall::Own => None,
+                        rig_engine::GuideCall::Off => Some(String::new()),
+                        rig_engine::GuideCall::From(k) => l.song.sections.get(k).map(|x| x.name.clone()),
                     },
                     cut_secs: {
                         let sec = &l.song.sections[it.section];
@@ -4420,6 +4427,9 @@ mod tests {
             let t = sec.start as f64 / sr as f64;
             let near = locs.iter().min_by(|a, b| (a.1 - t).abs().partial_cmp(&(b.1 - t).abs()).unwrap());
             eprintln!("{:>2} {:<14} {:>8.3}s shift {:>4}  ableton {:?}", k, sec.name, t, l.song.bar_shift(k), near.map(|(n, s)| (n.clone(), (s * 1000.0).round() / 1000.0)));
+            if let Some(Some((cs, ce))) = l.song.calls.get(k) {
+                eprintln!("      guide call {:.2}s..{:.2}s", *cs as f64 / l.sample_rate as f64, *ce as f64 / l.sample_rate as f64);
+            }
             let db = song_downbeats(&l.song, l.length, l.sample_rate as f64);
             if !db.is_empty() {
                 let on = db.iter().any(|d| (d - t).abs() < 0.002);
@@ -5038,7 +5048,7 @@ mod tests {
         let l = load(&folder, 48_000, 2).unwrap();
         assert_eq!((l.file.beats_per_bar, l.file.meter_den), (6, 8), "the click's accents say 6/8");
         let mut f = l.file.clone();
-        let b = |n: &str| songfile::Block { section: n.into(), muted: vec![], trims: vec![], note: String::new(), semis: 0, lift: 0.0, cut: [0.0; 2] };
+        let b = |n: &str| songfile::Block { section: n.into(), muted: vec![], trims: vec![], note: String::new(), semis: 0, lift: 0.0, cut: [0.0; 2], guide: None };
         f.arrangement = vec![b("Chorus"), b("Verse"), b("Chorus")];
         f.save(&folder).unwrap();
         let again = load(&folder, 48_000, 2).unwrap();
@@ -5064,7 +5074,7 @@ mod tests {
             </Locators></Locators><MasterTrack><DeviceChain><Mixer><Tempo><LomId Value="0" /><Manual Value="60" /></Tempo></Mixer></DeviceChain></MasterTrack></LiveSet></Ableton>"#).unwrap();
         let l = load(&folder, sr, 2).unwrap();
         let mk = |n: &str, bar: u32| songfile::Marker { name: n.into(), bar, at: None };
-        let b = |n: &str| songfile::Block { section: n.into(), muted: vec![], trims: vec![], note: String::new(), semis: 0, lift: 0.0, cut: [0.0; 2] };
+        let b = |n: &str| songfile::Block { section: n.into(), muted: vec![], trims: vec![], note: String::new(), semis: 0, lift: 0.0, cut: [0.0; 2], guide: None };
         let mut f = l.file.clone();
         f.markers = vec![mk("Count", 1), mk("Verse", 2), mk("Chorus", 6)];
         f.markers_from = Some("guide".into());
@@ -5190,7 +5200,7 @@ mod tests {
         let spec = clicksong::Spec { name: "M".into(), bpm: 60.0, beats_per_bar: 4, key: "E".into(), sections: vec![("Intro".into(), 2), ("Verse".into(), 2), ("Chorus".into(), 2)], guide: false };
         let (a, _) = clicksong::create(&root, &spec, &|_: &str| Some(vec![0.2f32; 4000])).unwrap();
         let mut l = load(&a, 48_000, 2).unwrap();
-        let blk = |n: &str| Block { section: n.into(), muted: vec![], trims: vec![], note: String::new(), semis: 0, lift: 0.0, cut: [0.0; 2] };
+        let blk = |n: &str| Block { section: n.into(), muted: vec![], trims: vec![], note: String::new(), semis: 0, lift: 0.0, cut: [0.0; 2], guide: None };
         l.file.arrangement = vec![blk("Intro"), blk("Verse"), blk("Chorus")];
         assert!(l.song.sections.iter().any(|s| s.name == "Verse"), "sections: {:?}", l.song.sections.iter().map(|s| &s.name).collect::<Vec<_>>());
         assert_eq!(arr_index(&l, 1), Some(1));
@@ -5201,7 +5211,7 @@ mod tests {
         l.file.transition.mode = songfile::TransitionMode::Segue;
         assert_eq!(medley_exit(&l), arr_index(&l, 1));
         // A block naming a section the song doesn't have is skipped by the engine.
-        l.file.arrangement.insert(0, Block { section: "Nope".into(), muted: vec![], trims: vec![], note: String::new(), semis: 0, lift: 0.0, cut: [0.0; 2] });
+        l.file.arrangement.insert(0, Block { section: "Nope".into(), muted: vec![], trims: vec![], note: String::new(), semis: 0, lift: 0.0, cut: [0.0; 2], guide: None });
         assert_eq!(arr_index(&l, 0), None);
         assert_eq!(arr_index(&l, 2), Some(1));
         // Blend lengths at 60 BPM, 48 kHz.

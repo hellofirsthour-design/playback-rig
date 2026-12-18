@@ -2,7 +2,7 @@
 //! locks or blocks. Commands come in through `handle`, which the host calls from
 //! the audio thread after draining a lock-free queue.
 
-use crate::model::{Arrangement, ClickMix, KeyLayer, Route, Song, StemAudio, StemInfo};
+use crate::model::{Arrangement, ClickMix, GuideCall, KeyLayer, Route, Song, StemAudio, StemInfo};
 use serde::{Deserialize, Serialize};
 
 /// When a queued jump happens.
@@ -764,8 +764,13 @@ impl Engine {
             Some(p) => (Some(p.target), p.at.saturating_sub(self.abs), Some(p.queued)),
             None => (self.natural_next(), self.block_len(self.item).saturating_sub(self.fpos), None),
         };
-        if let Some(n) = next {
-            let ns = self.arr.items[n].section;
+        // The call for what's coming: its own section's, or the one chosen for that block.
+        let call_of = |n: usize| match self.arr.items[n].call {
+            GuideCall::Own => Some(self.arr.items[n].section),
+            GuideCall::From(k) => Some(k),
+            GuideCall::Off => None,
+        };
+        if let Some(ns) = next.and_then(call_of) {
             if let Some(Some((cs, ce))) = self.song.calls.get(ns) {
                 let l = ce.saturating_sub(*cs);
                 if d > 0 && d <= l {
@@ -1465,6 +1470,29 @@ mod tests {
         e.handle(Command::Play);
         let out = run(&mut e, 24100);
         assert_eq!(out[0][8000 + 7000], 15000.0, "second C announced at the end of the first");
+    }
+
+    #[test]
+    fn a_block_can_take_another_sections_call_or_none() {
+        // A then C, with C played as the "intro": its block takes B's call (6000..8000),
+        // so the end of A says B's call (the count), not C's name.
+        let mut e = guide_rig(&["A", "C"]);
+        let mut arr = e.arrangement().clone();
+        arr.items[1].call = GuideCall::From(1);
+        e.swap_arrangement(&mut arr, 0);
+        e.handle(Command::Play);
+        let out = run(&mut e, 8100);
+        assert_eq!(out[0][5000], 5000.0, "before the call: A as recorded");
+        assert_eq!(out[0][7000], 7000.0, "B's call before the C block");
+        // No call: the end of A is silent on the guide (C's and B's calls both out).
+        let mut e = guide_rig(&["A", "C"]);
+        let mut arr = e.arrangement().clone();
+        arr.items[1].call = GuideCall::Off;
+        e.swap_arrangement(&mut arr, 0);
+        e.handle(Command::Play);
+        let out = run(&mut e, 8100);
+        assert_eq!(out[0][7000], 0.0, "no call");
+        assert_eq!(out[0][5000], 5000.0);
     }
 
     #[test]

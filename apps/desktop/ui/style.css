@@ -762,6 +762,7 @@ body.live-mode .bar .lcd { display: none }
 .bkey.start, .tkey.start { opacity: 1; box-shadow: 0 0 0 1px var(--cue) }
 .blk .nm .bkey { position: static; display: inline-block; margin-left: 6px; vertical-align: 2px; text-transform: none }
 .keypop { position: fixed; z-index: 40; width: 290px; background: var(--panel); border: 1px solid var(--line-2); border-radius: 12px; padding: 12px; display: grid; gap: 8px; box-shadow: 0 10px 40px rgba(0,0,0,.5) }
+.keypop .gsel { width: 100%; padding: 7px 8px; border-radius: 8px; background: var(--raised); color: var(--fg); border: 1px solid var(--line-2); font: inherit }
 .keypop .krow { display: flex; align-items: center; gap: 8px }
 .keypop .kval { flex: 1; text-align: center; font: 800 16px var(--f-mono) }
 #lvKey.mod { color: var(--cue) }

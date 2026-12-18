@@ -71,8 +71,8 @@
   // A modulated block's key: "+1 · F" (relative to the song's key as played).
   const modLabel = semis => { const s = V && V.song; if (!s || !semis) return ''; return `${semis > 0 ? '+' : ''}${semis} · ${keyName(s.key, (s.transpose || 0) + semis)}`; };
   const copyBlocks = () => blocks.map(b => ({ ...b, muted: [...b.muted], trims: copyTrims(b) }));
-  const strip = bs => bs.map(b => ({ section: b.section, muted: [...b.muted], trims: copyTrims(b), note: b.note || '', semis: b.semis || 0, lift: b.lift || 0, cut: b.cut ? [...b.cut] : [0, 0] }));
-  const withUid = bs => bs.map(b => ({ uid: uidSeq++, section: b.section, muted: [...b.muted], trims: copyTrims(b), fade_out: b.fade_out || null, note: b.note || '', semis: b.semis || 0, lift: b.lift || 0, cut: b.cut ? [...b.cut] : [0, 0], cut_secs: b.cut_secs ? [...b.cut_secs] : [0, 0] }));
+  const strip = bs => bs.map(b => ({ section: b.section, muted: [...b.muted], trims: copyTrims(b), note: b.note || '', semis: b.semis || 0, lift: b.lift || 0, cut: b.cut ? [...b.cut] : [0, 0], guide: b.guide == null ? null : b.guide }));
+  const withUid = bs => bs.map(b => ({ uid: uidSeq++, section: b.section, muted: [...b.muted], trims: copyTrims(b), fade_out: b.fade_out || null, note: b.note || '', semis: b.semis || 0, lift: b.lift || 0, cut: b.cut ? [...b.cut] : [0, 0], cut_secs: b.cut_secs ? [...b.cut_secs] : [0, 0], guide: b.guide == null ? null : b.guide }));
 
   function secColor(name) {
     const n = name.toLowerCase();
@@ -978,10 +978,10 @@
     const L = layout();
     L.forEach(o => {
       const d = el('div', 'blk'); d.dataset.i = o.i; d.style.setProperty('--c', secColor(o.b.section));
-      d.style.width = Math.max(96, o.b.section.length * 11 + 28 + (o.b.semis ? 78 + (o.b.lift ? 22 : 0) : 0), Math.min(220, o.sec.bars * 7)) + 'px';
+      d.style.width = Math.max(136, o.b.section.length * 11 + 28 + (o.b.semis ? 78 + (o.b.lift ? 22 : 0) : 0), Math.min(220, o.sec.bars * 7)) + 'px';
       d.append(el('div', 'prog'), el('div', 'nm', o.b.section));
       if (o.b.note) d.append(el('div', 'note', o.b.note));
-      d.append(el('div', 'sub', `${o.sec.bars < 0.95 ? 'pickup' : Math.round(o.sec.bars) + ' bars'}${o.b.muted.length ? ' · no ' + o.b.muted.join(', ') : ''}`));
+      d.append(el('div', 'sub', `${o.sec.bars < 0.95 ? 'pickup' : Math.round(o.sec.bars) + ' bars'}${o.b.muted.length ? ' · no ' + o.b.muted.join(', ') : ''}${o.b.guide == null ? '' : o.b.guide === '' ? ' · no call' : ' · called as ' + o.b.guide}`));
       d.append(el('span', 'num', String(o.i + 1)));
       if (o.b.semis) { const k = el('span', 'bkey' + (o.i > 0 && (blocks[o.i - 1] || {}).semis !== o.b.semis ? ' start' : ''), modLabel(o.b.semis) + (o.b.lift ? ` ↑${o.b.lift}` : '')); k.title = o.b.lift ? `Key change, starting ${o.b.lift} beats early` : 'Key change'; d.querySelector('.nm').append(k); }
       const tools = el('div', 'tools');
@@ -990,14 +990,17 @@
       ky.onclick = e => { e.stopPropagation(); editKey(d, o.i); };
       const dup = el('button', null, '⧉'); dup.title = 'Play this section twice'; dup.setAttribute('aria-label', 'Duplicate');
       dup.onpointerdown = e => e.stopPropagation();
-      dup.onclick = e => { e.stopPropagation(); const nb = blocks.slice(); nb.splice(o.i + 1, 0, { uid: uidSeq++, section: o.b.section, muted: [...o.b.muted], trims: copyTrims(o.b), note: '', semis: o.b.semis || 0, lift: 0, cut: o.b.cut ? [...o.b.cut] : [0, 0], cut_secs: o.b.cut_secs ? [...o.b.cut_secs] : [0, 0] }); commit(nb); };
+      dup.onclick = e => { e.stopPropagation(); const nb = blocks.slice(); nb.splice(o.i + 1, 0, { uid: uidSeq++, section: o.b.section, muted: [...o.b.muted], trims: copyTrims(o.b), note: '', semis: o.b.semis || 0, lift: 0, cut: o.b.cut ? [...o.b.cut] : [0, 0], cut_secs: o.b.cut_secs ? [...o.b.cut_secs] : [0, 0], guide: o.b.guide == null ? null : o.b.guide }); commit(nb); };
       const x = el('button', null, '✕'); x.title = 'Remove from the arrangement'; x.setAttribute('aria-label', 'Remove');
       x.onpointerdown = e => e.stopPropagation();
       x.onclick = e => { e.stopPropagation(); commit(blocks.filter((_, j) => j !== o.i)); };
       const nt = el('button', null, '✎'); nt.title = 'Note for this block (shows on the Live page)'; nt.setAttribute('aria-label', 'Note');
       nt.onpointerdown = e => e.stopPropagation();
       nt.onclick = e => { e.stopPropagation(); editNote(d, o.i); };
-      tools.append(ky, nt, dup, x); d.append(tools);
+      const gd = el('button', null, '🗣'); gd.title = 'What the guide calls before this block'; gd.setAttribute('aria-label', 'Guide call');
+      gd.onpointerdown = e => e.stopPropagation();
+      gd.onclick = e => { e.stopPropagation(); editGuide(d, o.i); };
+      tools.append(ky, gd, nt, dup, x); d.append(tools);
       d.onpointerdown = e => startDrag(e, { kind: 'block', from: o.i, el: d, onClick: () => send({ type: 'Goto', block: o.i }) });
       rail.append(d);
     });
@@ -1039,6 +1042,36 @@
     draw();
     pop.onkeydown = e => { if (e.key === 'Escape') { e.stopPropagation(); pop.remove(); } };
     document.body.append(pop);
+    setTimeout(() => document.addEventListener('pointerdown', function off(e) { if (!pop.contains(e.target)) { pop.remove(); document.removeEventListener('pointerdown', off, true); } }, true), 0);
+  }
+  // What the guide calls before a block: its own section's call, another section's (a
+  // chorus played as the intro gets the intro's call and count-in), or nothing.
+  function editGuide(d, i) {
+    document.querySelectorAll('.keypop').forEach(x => x.remove());
+    const b = blocks[i], pop = el('div', 'keypop'); pop.setAttribute('role', 'dialog'); pop.setAttribute('aria-label', `Guide call before ${b.section}`);
+    const r = d.getBoundingClientRect();
+    pop.style.left = Math.max(8, Math.min(window.innerWidth - 300, r.left)) + 'px'; pop.style.top = (r.bottom + 6) + 'px';
+    pop.append(el('div', 'lbl', `Before ${b.section}, the guide says`));
+    const sel = el('select', 'gsel'); sel.setAttribute('aria-label', 'Guide call');
+    const opt = (v, t) => { const o = el('option', null, t); o.value = v; sel.append(o); };
+    opt('__own', `${b.section} (its own call)`);
+    V.song.sections.map(x => x.name).filter(n => n !== b.section).forEach(n => opt(n, `${n}'s call`));
+    opt('__off', 'Nothing (click only)');
+    sel.value = b.guide == null ? '__own' : b.guide === '' ? '__off' : b.guide;
+    pop.append(sel);
+    pop.append(el('p', 'hint', 'Playing the chorus as the intro? Choose the intro\'s call and the band gets the intro\'s count-in instead of "Chorus". The tracks still play the chorus.'));
+    const acts = el('div', 'krow');
+    const ok = el('button', 'btn go', 'Apply'), no = el('button', 'btn', 'Cancel');
+    no.onclick = () => pop.remove();
+    ok.onclick = () => {
+      const v = sel.value, g = v === '__own' ? null : v === '__off' ? '' : v;
+      pop.remove();
+      if (g === (b.guide == null ? null : b.guide)) return;
+      const nb = copyBlocks(); nb[i].guide = g; commit(nb);
+    };
+    acts.append(ok, no); pop.append(acts);
+    pop.onkeydown = e => { e.stopPropagation(); if (e.key === 'Escape') pop.remove(); };
+    document.body.append(pop); sel.focus();
     setTimeout(() => document.addEventListener('pointerdown', function off(e) { if (!pop.contains(e.target)) { pop.remove(); document.removeEventListener('pointerdown', off, true); } }, true), 0);
   }
   // Inline note editor on a rail block: Enter saves, Escape cancels.

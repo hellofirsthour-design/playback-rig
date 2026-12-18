@@ -3,7 +3,7 @@
 //! bar number and name, so they survive a change of sample rate.
 
 use crate::decode::is_audio;
-use rig_engine::{ArrItem, Arrangement, Route, Section, Song, StemInfo, Trim};
+use rig_engine::{ArrItem, Arrangement, GuideCall, Route, Section, Song, StemInfo, Trim};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -52,6 +52,11 @@ pub struct Block {
     /// the Edit page): it plays only what's left and the next block follows with no gap.
     #[serde(default, skip_serializing_if = "no_cut")]
     pub cut: [f64; 2],
+    /// What the guide calls before this block: None = its own section's call; a section
+    /// name = that section's call (a chorus played as the intro, counted in like the
+    /// intro); "" = no call, just the click.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guide: Option<String>,
 }
 
 fn no_cut(c: &[f64; 2]) -> bool {
@@ -975,7 +980,12 @@ impl SongFile {
                     .collect();
                 let semis = b.semis.clamp(-11, 11);
                 let lift = ((b.lift.max(0.0) * beat).round() as u64).min(len);
-                Some(ArrItem { section, muted_stems, trims, fade_out: None, semis, lift, cut })
+                let call = match b.guide.as_deref() {
+                    None => GuideCall::Own,
+                    Some("") => GuideCall::Off,
+                    Some(n) => song.section_index(n).map_or(GuideCall::Own, GuideCall::From),
+                };
+                Some(ArrItem { section, muted_stems, trims, fade_out: None, semis, lift, cut, call })
             })
             .collect();
         let mut arr = if items.is_empty() { Arrangement::linear(&song) } else { Arrangement { items } };
@@ -1226,9 +1236,9 @@ mod tests {
             markers: vec![Marker { name: "Verse".into(), bar: 1, at: None }, Marker { name: "Chorus".into(), bar: 3, at: None }],
             stems: vec![StemFile { file: "Drums.wav".into(), name: "Drums".into(), route: Route::Pair(0), gain: 1.0, muted: false }],
             arrangement: vec![
-                Block { section: "Chorus".into(), muted: vec![], trims: vec![], note: String::new(), semis: 0, lift: 0.0, cut: [0.0; 2] },
-                Block { section: "Verse".into(), muted: vec!["Drums".into()], trims: vec![], note: String::new(), semis: 0, lift: 0.0, cut: [0.0; 2] },
-                Block { section: "Missing".into(), muted: vec![], trims: vec![], note: String::new(), semis: 0, lift: 0.0, cut: [0.0; 2] },
+                Block { section: "Chorus".into(), muted: vec![], trims: vec![], note: String::new(), semis: 0, lift: 0.0, cut: [0.0; 2], guide: None },
+                Block { section: "Verse".into(), muted: vec!["Drums".into()], trims: vec![], note: String::new(), semis: 0, lift: 0.0, cut: [0.0; 2], guide: None },
+                Block { section: "Missing".into(), muted: vec![], trims: vec![], note: String::new(), semis: 0, lift: 0.0, cut: [0.0; 2], guide: None },
             ],
             markers_from: None,
                 transpose: 0,
@@ -1273,6 +1283,14 @@ mod tests {
         assert_eq!(sf.build(1000, 20_000).unwrap().1.items[0].cut, (0, 0));
         assert!(serde_json::to_string(&sf.arrangement[1]).unwrap().find("cut").is_none(), "no cut, nothing saved");
         sf.arrangement[0].cut = [0.0; 2];
+        // The guide's call before a block: its own, another section's, or none.
+        sf.arrangement[0].guide = Some("Verse".into());
+        assert_eq!(sf.build(1000, 20_000).unwrap().1.items[0].call, GuideCall::From(1));
+        sf.arrangement[0].guide = Some(String::new());
+        assert_eq!(sf.build(1000, 20_000).unwrap().1.items[0].call, GuideCall::Off);
+        sf.arrangement[0].guide = Some("Nowhere".into());
+        assert_eq!(sf.build(1000, 20_000).unwrap().1.items[0].call, GuideCall::Own, "a section that's gone: its own call");
+        sf.arrangement[0].guide = None;
         // An old song file (no transition, no ending, no trims) still loads.
         let old: SongFile = serde_json::from_str(r#"{"name":"S","bpm":60,"beats_per_bar":4,"click":false,"markers":[],"stems":[],"arrangement":[{"section":"Verse","muted":[]}]}"#).unwrap();
         assert_eq!(old.transition, Transition::default());

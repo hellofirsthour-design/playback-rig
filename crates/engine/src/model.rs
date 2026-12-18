@@ -241,11 +241,27 @@ pub struct ArrItem {
     /// all count from where the block now starts.
     #[serde(default)]
     pub cut: (u64, u64),
+    /// What the guide calls before this block: its own section's call, another
+    /// section's (a chorus played as the intro gets the intro's call and count), or nothing.
+    #[serde(default)]
+    pub call: GuideCall,
+}
+
+/// The guide's call before a block.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum GuideCall {
+    /// The call recorded for the block's own section.
+    #[default]
+    Own,
+    /// The call recorded for another section (index into `Song::sections`).
+    From(usize),
+    /// No call: just the click.
+    Off,
 }
 
 impl ArrItem {
     pub fn new(section: usize) -> Self {
-        ArrItem { section, muted_stems: vec![], trims: vec![], fade_out: None, semis: 0, lift: 0, cut: (0, 0) }
+        ArrItem { section, muted_stems: vec![], trims: vec![], fade_out: None, semis: 0, lift: 0, cut: (0, 0), call: GuideCall::Own }
     }
     /// The part of its section this block plays: (first source frame, length), after cuts.
     /// Always at least one frame.
