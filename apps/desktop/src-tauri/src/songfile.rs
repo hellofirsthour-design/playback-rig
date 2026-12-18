@@ -48,6 +48,14 @@ pub struct Block {
     /// block before plays in the new key, so a V chord there becomes the new key's V).
     #[serde(default, skip_serializing_if = "is_zero_f")]
     pub lift: f64,
+    /// Beats cut off the section's start and end for this block (drag a section's edge on
+    /// the Edit page): it plays only what's left and the next block follows with no gap.
+    #[serde(default, skip_serializing_if = "no_cut")]
+    pub cut: [f64; 2],
+}
+
+fn no_cut(c: &[f64; 2]) -> bool {
+    c[0] <= 0.0 && c[1] <= 0.0
 }
 
 fn is_zero(x: &i32) -> bool {
@@ -944,7 +952,17 @@ impl SongFile {
                 let lead_alias = lead.is_some() && (b.section == "Top" || b.section == "Count-in");
                 let section = song.section_index(&b.section).or(lead_alias.then_some(0))?;
                 let muted_stems = b.muted.iter().filter_map(|m| self.stems.iter().position(|s| &s.name == m)).collect();
-                let len = song.sections[section].len();
+                // The cut, by the song's own beats (so it follows tempo changes); at least a
+                // beat is always left.
+                let sec = &song.sections[section];
+                let (b0, b1) = (song.beat_pos(sec.start as f64), song.beat_pos(sec.end as f64));
+                let ca = if b.cut[0].is_finite() { b.cut[0].max(0.0) } else { 0.0 };
+                let cb = if b.cut[1].is_finite() { b.cut[1].max(0.0) } else { 0.0 };
+                let (ca, cb) = if b1 - b0 - ca - cb < 1.0 { (0.0, 0.0) } else { (ca, cb) };
+                let fa = if ca > 0.0 { (song.beat_frame(b0 + ca).round() as u64).saturating_sub(sec.start).min(sec.len()) } else { 0 };
+                let fb = if cb > 0.0 { sec.end.saturating_sub(song.beat_frame(b1 - cb).round() as u64).min(sec.len()) } else { 0 };
+                let cut = (fa, fb);
+                let len = sec.len().saturating_sub(fa + fb).max(1);
                 let trims = b
                     .trims
                     .iter()
@@ -957,13 +975,13 @@ impl SongFile {
                     .collect();
                 let semis = b.semis.clamp(-11, 11);
                 let lift = ((b.lift.max(0.0) * beat).round() as u64).min(len);
-                Some(ArrItem { section, muted_stems, trims, fade_out: None, semis, lift })
+                Some(ArrItem { section, muted_stems, trims, fade_out: None, semis, lift, cut })
             })
             .collect();
         let mut arr = if items.is_empty() { Arrangement::linear(&song) } else { Arrangement { items } };
         // The ending: the last block fades out early.
         if let (Some(e), Some(last)) = (self.ending, arr.items.last_mut()) {
-            let len = song.sections[last.section].len();
+            let len = last.span(&song).1;
             let at = ((e.at.max(0.0) * bar).round() as u64).min(len.saturating_sub(1));
             let l = ((e.bars.max(0.0) * bar).round() as u64).clamp(1, len - at);
             last.fade_out = Some((at, l));
@@ -1208,9 +1226,9 @@ mod tests {
             markers: vec![Marker { name: "Verse".into(), bar: 1, at: None }, Marker { name: "Chorus".into(), bar: 3, at: None }],
             stems: vec![StemFile { file: "Drums.wav".into(), name: "Drums".into(), route: Route::Pair(0), gain: 1.0, muted: false }],
             arrangement: vec![
-                Block { section: "Chorus".into(), muted: vec![], trims: vec![], note: String::new(), semis: 0, lift: 0.0 },
-                Block { section: "Verse".into(), muted: vec!["Drums".into()], trims: vec![], note: String::new(), semis: 0, lift: 0.0 },
-                Block { section: "Missing".into(), muted: vec![], trims: vec![], note: String::new(), semis: 0, lift: 0.0 },
+                Block { section: "Chorus".into(), muted: vec![], trims: vec![], note: String::new(), semis: 0, lift: 0.0, cut: [0.0; 2] },
+                Block { section: "Verse".into(), muted: vec!["Drums".into()], trims: vec![], note: String::new(), semis: 0, lift: 0.0, cut: [0.0; 2] },
+                Block { section: "Missing".into(), muted: vec![], trims: vec![], note: String::new(), semis: 0, lift: 0.0, cut: [0.0; 2] },
             ],
             markers_from: None,
                 transpose: 0,
@@ -1244,6 +1262,17 @@ mod tests {
         assert_eq!(arr.items[1].trims, vec![Trim { stem: 0, start: 2000, end: 6000, fade_in: 1000, fade_out: 0 }], "unknown tracks are skipped");
         assert_eq!(arr.items[1].fade_out, Some((4000, 2000)), "the ending is on the last block");
         assert_eq!(arr.items[0].fade_out, None);
+        // A block with a beat cut off its end and half a beat off its start (60 BPM, SR
+        // 1000): it plays 500..7500 of its section; a cut that would leave less than a beat
+        // is ignored.
+        sf.arrangement[0].cut = [0.5, 1.0];
+        let (song2, arr) = sf.build(1000, 20_000).unwrap();
+        assert_eq!(arr.items[0].cut, (500, 1000));
+        assert_eq!(arr.items[0].span(&song2), (song2.sections[2].start + 500, song2.sections[2].len() - 1500));
+        sf.arrangement[0].cut = [6.0, 6.0];
+        assert_eq!(sf.build(1000, 20_000).unwrap().1.items[0].cut, (0, 0));
+        assert!(serde_json::to_string(&sf.arrangement[1]).unwrap().find("cut").is_none(), "no cut, nothing saved");
+        sf.arrangement[0].cut = [0.0; 2];
         // An old song file (no transition, no ending, no trims) still loads.
         let old: SongFile = serde_json::from_str(r#"{"name":"S","bpm":60,"beats_per_bar":4,"click":false,"markers":[],"stems":[],"arrangement":[{"section":"Verse","muted":[]}]}"#).unwrap();
         assert_eq!(old.transition, Transition::default());

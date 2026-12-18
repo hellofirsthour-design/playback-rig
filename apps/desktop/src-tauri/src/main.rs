@@ -604,9 +604,9 @@ fn entry_item(l: &Loaded, enter_at: Option<usize>) -> usize {
 fn exit_src(l: &Loaded) -> Option<u64> {
     let k = medley_exit(l).or_else(|| l.arr.items.len().checked_sub(1))?;
     let it = &l.arr.items[k];
-    let sec = &l.song.sections[it.section];
-    let len = it.fade_out.map_or(sec.len(), |(s, f)| sec.len().min(s + f));
-    Some(sec.start + len)
+    let (start, blen) = it.span(&l.song);
+    let len = it.fade_out.map_or(blen, |(s, f)| blen.min(s + f));
+    Some(start + len)
 }
 
 /// Builds a smooth transition from `cur` (ending at `exit`, a source frame; None for a
@@ -617,7 +617,8 @@ fn prepare(sig: String, cur: Side, exit: Option<u64>, cur_bpm: f64, next: Side, 
     let nview: Vec<(&StemAudio, &str, f32)> = (0..next.stems.len()).map(|i| (&next.stems[i], next.names[i].as_str(), next.gains[i])).collect();
     let beat_out = (sr as f64 * 60.0 / cur_bpm.max(20.0)).round() as u64;
     let bar_out = beat_out * cur.song.beats_per_bar.max(1) as u64;
-    let sec = &next.song.sections[next.arr.items[entry].section];
+    let (sec_start, sec_len) = next.arr.items[entry].span(&next.song);
+    let sec = rig_engine::Section { name: String::new(), start: sec_start, end: sec_start + sec_len };
     let to_bpm = next.song.bpm_at(sec.start as f64);
     let beat_src = sr as f64 * 60.0 / to_bpm.max(20.0);
     // The tempo glide: hold the last song's tempo two bars, ease in by the first guide call.
@@ -1308,11 +1309,11 @@ fn layer_spec(song: &Song, arr: &Arrangement) -> Vec<(i32, u64, u64)> {
         }
     };
     for (i, it) in arr.items.iter().enumerate() {
-        let sec = &song.sections[it.section];
-        add(it.semis, sec.start, sec.end);
+        let (a, n) = it.span(song);
+        add(it.semis, a, a + n);
         if it.lift > 0 && i > 0 {
-            let prev = &song.sections[arr.items[i - 1].section];
-            add(it.semis, prev.end.saturating_sub(it.lift).max(prev.start), prev.end);
+            let (pa, pn) = arr.items[i - 1].span(song);
+            add(it.semis, (pa + pn).saturating_sub(it.lift).max(pa), pa + pn);
         }
     }
     spec.sort_by_key(|x| x.0);
@@ -1805,7 +1806,7 @@ fn sync_next(app: &AppHandle, state: &AppState) {
 /// Length in frames of the song's last bar (where a crossfade happens), following
 /// any tempo change.
 fn end_bar(l: &Loaded) -> f64 {
-    let end = l.arr.items.last().map_or(l.length, |it| l.song.sections[it.section].end) as f64;
+    let end = l.arr.items.last().map_or(l.length, |it| { let (a, n) = it.span(&l.song); a + n }) as f64;
     let e = l.song.beat_pos(end);
     let bpb = l.song.beats_per_bar.max(1) as f64;
     (l.song.beat_frame(e) - l.song.beat_frame(e - bpb)).max(1.0)
@@ -1992,6 +1993,9 @@ struct BlockView {
     /// Modulation: semitones from the song's key, and the lift into it (beats).
     semis: i32,
     lift: f64,
+    /// Beats cut off the section's start and end for this block, and the same in seconds.
+    cut: [f64; 2],
+    cut_secs: [f64; 2],
 }
 
 #[derive(Serialize)]
@@ -2103,7 +2107,20 @@ impl SongView {
                     section: l.song.sections[it.section].name.clone(),
                     section_index: it.section,
                     muted: it.muted_stems.iter().map(|&i| l.file.stems[i].name.clone()).collect(),
-                    bars: l.song.sections[it.section].len() as f64 / bar,
+                    bars: it.span(&l.song).1 as f64 / bar,
+                    cut: {
+                        // The cuts in beats (as saved) and in seconds (for the timeline).
+                        let sec = &l.song.sections[it.section];
+                        let (a, n) = it.span(&l.song);
+                        let bp = |f: u64| l.song.beat_pos(f as f64);
+                        let r = |x: f64| (x * 1000.0).round() / 1000.0;
+                        [r(bp(a) - bp(sec.start)), r(bp(sec.end) - bp(a + n))]
+                    },
+                    cut_secs: {
+                        let sec = &l.song.sections[it.section];
+                        let (a, n) = it.span(&l.song);
+                        [(a - sec.start) as f64 / l.sample_rate as f64, (sec.end - a - n) as f64 / l.sample_rate as f64]
+                    },
                     trims: it
                         .trims
                         .iter()
@@ -5021,7 +5038,7 @@ mod tests {
         let l = load(&folder, 48_000, 2).unwrap();
         assert_eq!((l.file.beats_per_bar, l.file.meter_den), (6, 8), "the click's accents say 6/8");
         let mut f = l.file.clone();
-        let b = |n: &str| songfile::Block { section: n.into(), muted: vec![], trims: vec![], note: String::new(), semis: 0, lift: 0.0 };
+        let b = |n: &str| songfile::Block { section: n.into(), muted: vec![], trims: vec![], note: String::new(), semis: 0, lift: 0.0, cut: [0.0; 2] };
         f.arrangement = vec![b("Chorus"), b("Verse"), b("Chorus")];
         f.save(&folder).unwrap();
         let again = load(&folder, 48_000, 2).unwrap();
@@ -5047,7 +5064,7 @@ mod tests {
             </Locators></Locators><MasterTrack><DeviceChain><Mixer><Tempo><LomId Value="0" /><Manual Value="60" /></Tempo></Mixer></DeviceChain></MasterTrack></LiveSet></Ableton>"#).unwrap();
         let l = load(&folder, sr, 2).unwrap();
         let mk = |n: &str, bar: u32| songfile::Marker { name: n.into(), bar, at: None };
-        let b = |n: &str| songfile::Block { section: n.into(), muted: vec![], trims: vec![], note: String::new(), semis: 0, lift: 0.0 };
+        let b = |n: &str| songfile::Block { section: n.into(), muted: vec![], trims: vec![], note: String::new(), semis: 0, lift: 0.0, cut: [0.0; 2] };
         let mut f = l.file.clone();
         f.markers = vec![mk("Count", 1), mk("Verse", 2), mk("Chorus", 6)];
         f.markers_from = Some("guide".into());
@@ -5173,7 +5190,7 @@ mod tests {
         let spec = clicksong::Spec { name: "M".into(), bpm: 60.0, beats_per_bar: 4, key: "E".into(), sections: vec![("Intro".into(), 2), ("Verse".into(), 2), ("Chorus".into(), 2)], guide: false };
         let (a, _) = clicksong::create(&root, &spec, &|_: &str| Some(vec![0.2f32; 4000])).unwrap();
         let mut l = load(&a, 48_000, 2).unwrap();
-        let blk = |n: &str| Block { section: n.into(), muted: vec![], trims: vec![], note: String::new(), semis: 0, lift: 0.0 };
+        let blk = |n: &str| Block { section: n.into(), muted: vec![], trims: vec![], note: String::new(), semis: 0, lift: 0.0, cut: [0.0; 2] };
         l.file.arrangement = vec![blk("Intro"), blk("Verse"), blk("Chorus")];
         assert!(l.song.sections.iter().any(|s| s.name == "Verse"), "sections: {:?}", l.song.sections.iter().map(|s| &s.name).collect::<Vec<_>>());
         assert_eq!(arr_index(&l, 1), Some(1));
@@ -5184,7 +5201,7 @@ mod tests {
         l.file.transition.mode = songfile::TransitionMode::Segue;
         assert_eq!(medley_exit(&l), arr_index(&l, 1));
         // A block naming a section the song doesn't have is skipped by the engine.
-        l.file.arrangement.insert(0, Block { section: "Nope".into(), muted: vec![], trims: vec![], note: String::new(), semis: 0, lift: 0.0 });
+        l.file.arrangement.insert(0, Block { section: "Nope".into(), muted: vec![], trims: vec![], note: String::new(), semis: 0, lift: 0.0, cut: [0.0; 2] });
         assert_eq!(arr_index(&l, 0), None);
         assert_eq!(arr_index(&l, 2), Some(1));
         // Blend lengths at 60 BPM, 48 kHz.

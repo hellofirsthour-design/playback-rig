@@ -2,7 +2,7 @@
 //! locks or blocks. Commands come in through `handle`, which the host calls from
 //! the audio thread after draining a lock-free queue.
 
-use crate::model::{Arrangement, ClickMix, KeyLayer, Route, Section, Song, StemAudio, StemInfo};
+use crate::model::{Arrangement, ClickMix, KeyLayer, Route, Song, StemAudio, StemInfo};
 use serde::{Deserialize, Serialize};
 
 /// When a queued jump happens.
@@ -480,7 +480,7 @@ impl Engine {
         self.snap_gains();
         if self.count_in {
             // One bar at the tempo where playback starts.
-            let s = self.section(self.item).start as f64 + self.fpos as f64;
+            let s = self.start_of(self.item) as f64 + self.fpos as f64;
             let fpb = self.song.sample_rate as f64 * 60.0 / self.song.bpm_at(s);
             self.count_total = (fpb * self.song.beats_per_bar as f64).round() as u64;
             self.count_left = self.count_total;
@@ -524,8 +524,9 @@ impl Engine {
         self.pending = Some(Pending { target, at, from: 0, queued: self.abs });
     }
 
-    fn section(&self, item: usize) -> &Section {
-        &self.song.sections[self.arr.items[item].section]
+    /// The block's first source frame (its section's start, after any cut).
+    fn start_of(&self, item: usize) -> u64 {
+        self.arr.items[item].span(&self.song).0
     }
 
     /// The song in the other keys its blocks modulate to (made off the audio thread).
@@ -568,7 +569,7 @@ impl Engine {
 
     /// How long a block plays: its section, or less if it fades out early.
     fn block_len(&self, item: usize) -> u64 {
-        let len = self.section(item).len();
+        let len = self.arr.items[item].span(&self.song).1;
         match self.arr.items[item].fade_out {
             Some((s, l)) => len.min(s + l).max(1),
             None => len,
@@ -606,7 +607,7 @@ impl Engine {
         if !self.playing || self.count_left > 0 || self.wait > 0 || self.stopping.is_some() {
             return None;
         }
-        let s = (self.section(self.item).start + self.fpos) as f64;
+        let s = (self.start_of(self.item) + self.fpos) as f64;
         let bpb = self.song.beats_per_bar.max(1) as f64;
         Some(((self.song.beat_pos(s) - self.shift()).rem_euclid(bpb), self.song.bpm_at(s)))
     }
@@ -622,13 +623,13 @@ impl Engine {
 
     /// Absolute frame of the next allowed jump point.
     fn boundary(&self, q: Quantize) -> u64 {
-        let sec = self.section(self.item);
+        let start = self.start_of(self.item);
         let rem = self.block_len(self.item).saturating_sub(self.fpos);
         let d = match q {
             Quantize::Now => self.fade,
             Quantize::SectionEnd => rem,
             Quantize::Bar => {
-                let s = (sec.start + self.fpos) as f64;
+                let s = (start + self.fpos) as f64;
                 let bpb = self.song.beats_per_bar as f64;
                 let sh = self.shift();
                 let mut nb = ((self.song.beat_pos(s) - sh) / bpb).ceil() * bpb + sh;
@@ -656,11 +657,12 @@ impl Engine {
     }
 
     fn contiguous(&self, a: usize, b: usize) -> bool {
-        self.block_len(a) == self.section(a).len() && self.section(a).end == self.section(b).start
+        let (sa, la) = self.arr.items[a].span(&self.song);
+        self.block_len(a) == la && sa + la == self.start_of(b)
     }
 
     fn start_tail(&mut self, len: u64) {
-        self.tail_src = self.section(self.item).start + self.fpos;
+        self.tail_src = self.start_of(self.item) + self.fpos;
         self.tail_semis = self.cur_semis;
         self.tail_len = len;
         self.tail_left = len;
@@ -755,7 +757,9 @@ impl Engine {
     /// next (planned, queued, repeated or vamped); the call the recording had there for
     /// a different section is silenced.
     fn guide_src(&self, src: u64) -> Option<u64> {
-        let sec = self.section(self.item);
+        let it = &self.arr.items[self.item];
+        let sec_end = self.song.sections[it.section].end;
+        let start = self.start_of(self.item);
         let (next, d, queued) = match &self.pending {
             Some(p) => (Some(p.target), p.at.saturating_sub(self.abs), Some(p.queued)),
             None => (self.natural_next(), self.block_len(self.item).saturating_sub(self.fpos), None),
@@ -779,8 +783,12 @@ impl Engine {
                 }
             }
         }
-        let end = sec.start + self.block_len(self.item);
-        let silenced = self.song.calls.iter().flatten().any(|(cs, ce)| *ce == end && src >= *cs && src < *ce);
+        // The recording's own call before where this block ends, or before where its
+        // section ends when the block's end is cut off (that call is for a section that
+        // isn't coming at that moment).
+        let end = start + self.block_len(self.item);
+        let cut_end = it.cut.1 > 0;
+        let silenced = self.song.calls.iter().flatten().any(|(cs, ce)| (*ce == end || (cut_end && *ce == sec_end)) && src >= *cs && src < *ce);
         if silenced {
             None
         } else {
@@ -1039,7 +1047,7 @@ impl Engine {
                 }
             }
             // Stems.
-            let src = self.section(self.item).start + self.fpos;
+            let src = self.start_of(self.item) + self.fpos;
             // The click track's level here: each recorded click by where it lands (its window
             // opens 10 ms before the grid point, so the whole click gets one level).
             let click_track = if self.click_mix.is_plain() {
@@ -1146,12 +1154,12 @@ impl Engine {
 
     pub fn snapshot(&self) -> Snapshot {
         let it = self.item.min(self.arr.items.len() - 1);
-        let sec = self.section(it);
-        let src = (sec.start + self.fpos) as f64;
+        let start = self.start_of(it);
+        let src = (start + self.fpos) as f64;
         let pos = self.song.beat_pos(src);
         let beat = pos.floor() as i64;
         let bpb = self.song.beats_per_bar as i64;
-        let end = self.song.beat_pos((sec.start + self.block_len(it)) as f64);
+        let end = self.song.beat_pos((start + self.block_len(it)) as f64);
         Snapshot {
             playing: self.playing,
             counting_in: self.count_left > 0,
@@ -1242,6 +1250,38 @@ mod tests {
         assert_eq!(out[0][24050], 0.0);
         let s = e.snapshot();
         assert!(!s.playing && s.finished);
+    }
+
+    #[test]
+    fn a_cut_block_plays_only_what_is_left_and_the_next_follows_with_no_gap() {
+        // Cut A's last beat (1000 frames) and B's first half beat (500): A plays 0..7000,
+        // then B straight on from 8500, then C as recorded. 22500 frames in all.
+        let mut e = rig(None);
+        let mut arr = e.arrangement().clone();
+        arr.items[0].cut = (0, 1000);
+        arr.items[1].cut = (500, 0);
+        e.swap_arrangement(&mut arr, 0);
+        e.handle(Command::Play);
+        assert_eq!(e.snapshot().section_frames, 7000);
+        let out = run(&mut e, 22600);
+        assert_eq!(out[0][6900], 6900.0, "A as recorded");
+        assert!(out[0][6999].abs() <= 6999.0, "never louder at the seam");
+        assert_eq!(out[0][7050], 8550.0, "B right after A's cut, from its own cut");
+        assert_eq!(out[0][14499], 15999.0, "B to its end");
+        assert_eq!(out[0][14500], 16000.0, "B into C, which follows on as recorded");
+        assert_eq!(out[0][22499], 23999.0);
+        assert_eq!(out[0][22550], 0.0, "and the song ends 1500 frames sooner");
+        assert!(e.snapshot().finished);
+    }
+
+    #[test]
+    fn a_cut_never_leaves_a_block_with_nothing_to_play() {
+        let e = rig(None);
+        let mut it = e.arrangement().items[0].clone();
+        it.cut = (9000, 9000);
+        assert_eq!(it.span(e.song()), (7999, 1));
+        it.cut = (2000, 3000);
+        assert_eq!(it.span(e.song()), (2000, 3000));
     }
 
     #[test]

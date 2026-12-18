@@ -71,8 +71,8 @@
   // A modulated block's key: "+1 · F" (relative to the song's key as played).
   const modLabel = semis => { const s = V && V.song; if (!s || !semis) return ''; return `${semis > 0 ? '+' : ''}${semis} · ${keyName(s.key, (s.transpose || 0) + semis)}`; };
   const copyBlocks = () => blocks.map(b => ({ ...b, muted: [...b.muted], trims: copyTrims(b) }));
-  const strip = bs => bs.map(b => ({ section: b.section, muted: [...b.muted], trims: copyTrims(b), note: b.note || '', semis: b.semis || 0, lift: b.lift || 0 }));
-  const withUid = bs => bs.map(b => ({ uid: uidSeq++, section: b.section, muted: [...b.muted], trims: copyTrims(b), fade_out: b.fade_out || null, note: b.note || '', semis: b.semis || 0, lift: b.lift || 0 }));
+  const strip = bs => bs.map(b => ({ section: b.section, muted: [...b.muted], trims: copyTrims(b), note: b.note || '', semis: b.semis || 0, lift: b.lift || 0, cut: b.cut ? [...b.cut] : [0, 0] }));
+  const withUid = bs => bs.map(b => ({ uid: uidSeq++, section: b.section, muted: [...b.muted], trims: copyTrims(b), fade_out: b.fade_out || null, note: b.note || '', semis: b.semis || 0, lift: b.lift || 0, cut: b.cut ? [...b.cut] : [0, 0], cut_secs: b.cut_secs ? [...b.cut_secs] : [0, 0] }));
 
   function secColor(name) {
     const n = name.toLowerCase();
@@ -140,15 +140,20 @@
     for (let n = Math.ceil((a - off) / bs - 1e-6); off + n * bs < b - 1e-6; n++) out.push(off + n * bs);
     return out;
   }
+  // A block's cuts in seconds: exact from the app once saved, by the beat while dragging.
+  const cutSecs = b => (b.cut_secs && b.cut && b.cut_secs.length === 2 ? b.cut_secs : b.cut ? b.cut.map(x => x * 60 / playBpm()) : [0, 0]);
   function layout() {
     if (!V || !V.song) return [];
     let t = 0, bar = 1;
     return blocks.map((b, i) => {
       const sec = V.song.sections.find(x => x.name === b.section) || { start_sec: 0, secs: 0, bars: 0, bar: 1 };
+      // A cut block (its section's edge dragged in) plays only what's left: `src0` is where
+      // it starts in the audio, and the blocks after it close up behind it.
+      const cs = cutSecs(b), src0 = sec.start_sec + cs[0], left = Math.max(0.01, sec.secs - cs[0] - cs[1]);
       // A block with an ending fade stops where the fade does.
-      const secs = b.fade_out ? Math.min(sec.secs, (b.fade_out[0] + b.fade_out[1]) * barSec()) : sec.secs;
-      const beats = downbeats(sec.start_sec, sec.start_sec + secs);
-      const o = { i, b, sec, start: t, secs, bar, beats };
+      const secs = b.fade_out ? Math.min(left, (b.fade_out[0] + b.fade_out[1]) * barSec()) : left;
+      const beats = downbeats(src0, src0 + secs);
+      const o = { i, b, sec, src0, start: t, secs, bar, beats };
       t += secs; bar += beats.length;
       return o;
     });
@@ -311,7 +316,7 @@
       t.style.width = Math.round(Math.max(120, Math.min(300, 70 + bars * 12))) + 'px';
       t.append(el('b', null, o.b.section), el('small', null, `${o.i + 1} · ${o.sec.bars < 0.95 ? 'pickup' : Math.round(bars) + ' bars'}${o.b.muted.length ? ' · no ' + o.b.muted.join(', ') : ''}`));
       if (o.b.fade_out) { const f = el('i', 'tfade'); f.style.width = Math.min(100, o.b.fade_out[1] / bars * 100) + '%'; t.append(f); }
-      const tags = (o.b.trims && o.b.trims.length ? '✂' : '') + (o.b.fade_out ? ' fade' : '');
+      const tags = (o.b.trims && o.b.trims.length ? '✂' : '') + (o.b.cut && (o.b.cut[0] || o.b.cut[1]) ? ' cut' : '') + (o.b.fade_out ? ' fade' : '');
       if (tags) t.append(el('span', 'tags', tags.trim()));
       if (o.b.note) t.append(el('span', 'tnote', o.b.note));
       if (o.b.semis) { const k = el('span', 'tkey' + (o.i > 0 && (blocks[o.i - 1] || {}).semis !== o.b.semis ? ' start' : ''), modLabel(o.b.semis)); k.title = o.b.lift ? `Key change, starting ${o.b.lift} beats early` : 'Key change'; t.append(k); }
@@ -985,7 +990,7 @@
       ky.onclick = e => { e.stopPropagation(); editKey(d, o.i); };
       const dup = el('button', null, '⧉'); dup.title = 'Play this section twice'; dup.setAttribute('aria-label', 'Duplicate');
       dup.onpointerdown = e => e.stopPropagation();
-      dup.onclick = e => { e.stopPropagation(); const nb = blocks.slice(); nb.splice(o.i + 1, 0, { uid: uidSeq++, section: o.b.section, muted: [...o.b.muted], trims: copyTrims(o.b), note: '', semis: o.b.semis || 0, lift: 0 }); commit(nb); };
+      dup.onclick = e => { e.stopPropagation(); const nb = blocks.slice(); nb.splice(o.i + 1, 0, { uid: uidSeq++, section: o.b.section, muted: [...o.b.muted], trims: copyTrims(o.b), note: '', semis: o.b.semis || 0, lift: 0, cut: o.b.cut ? [...o.b.cut] : [0, 0], cut_secs: o.b.cut_secs ? [...o.b.cut_secs] : [0, 0] }); commit(nb); };
       const x = el('button', null, '✕'); x.title = 'Remove from the arrangement'; x.setAttribute('aria-label', 'Remove');
       x.onpointerdown = e => e.stopPropagation();
       x.onclick = e => { e.stopPropagation(); commit(blocks.filter((_, j) => j !== o.i)); };
@@ -1136,6 +1141,10 @@
       const v = await invoke('set_arrangement', { blocks: strip(nb), keep });
       if (keep != null && snap) snap = { ...snap, item: keep, pending: null };
       await refresh(v);
+      // The app's exact cut lengths (it measures them on the song's own beats).
+      const sb = V.song && V.song.blocks;
+      if (sb && sb.length === blocks.length) blocks.forEach((b, i) => { if (sb[i].section === b.section && sb[i].cut && sb[i].cut_secs) { b.cut = [...sb[i].cut]; b.cut_secs = [...sb[i].cut_secs]; } });
+      dirty = true;
     }
     catch (e) { blocks = prev; if (!noUndo) undo.pop(); renderRail(); err(e); }
   }
@@ -1287,7 +1296,7 @@
     // and a section that doesn't start on a downbeat shows up instead of hiding.
     L.forEach(o => {
       for (let k = 0; k < o.beats.length; k++) {
-        const x = X(o.start + (o.beats[k] - o.sec.start_sec)); if (x < -2 || x > w + 2) continue;
+        const x = X(o.start + (o.beats[k] - o.src0)); if (x < -2 || x > w + 2) continue;
         const bar = o.bar + k;
         g.fillStyle = (bar - 1) % step === 0 ? C.tickStrong : C.tick;
         g.fillRect(Math.round(x), (bar - 1) % step === 0 ? 4 : 13, 1, (bar - 1) % step === 0 ? 16 : 7);
@@ -1300,6 +1309,8 @@
       g.fillStyle = secColor(o.b.section); g.globalAlpha = o.i === cur ? 1 : 0.78;
       rrect(g, x0 + 1, RULER_H + 2, Math.max(1, x1 - x0 - 2), 26, 4); g.globalAlpha = 1;
       if (snap && snap.pending === o.i && Math.floor(performance.now() / 250) % 2) { g.strokeStyle = '#ffd23f'; g.lineWidth = 2; g.strokeRect(x0 + 2, RULER_H + 3, x1 - x0 - 4, 24); }
+      // A cut edge: a bright notch, so a shortened section shows at a glance.
+      if (o.b.cut) { g.fillStyle = '#f4efe4'; if (o.b.cut[0] > 0) g.fillRect(x0 + 1, RULER_H + 2, 3, 26); if (o.b.cut[1] > 0) g.fillRect(x1 - 4, RULER_H + 2, 3, 26); }
       g.save(); g.beginPath(); g.rect(x0 + 1, RULER_H, Math.max(0, x1 - x0 - 4), 30); g.clip();
       g.fillStyle = '#0b0b0c'; g.font = '800 12px ui-rounded, -apple-system, system-ui, sans-serif';
       g.fillText((snap && snap.vamp && o.i === cur ? '↻ ' : '') + o.b.section.toUpperCase(), x0 + 7, RULER_H + 15); g.restore();
@@ -1328,7 +1339,7 @@
           const mid = top + 2 + (ch - 2) / 2, amp = (ch - 6) / 2;
           const a = Math.max(0, Math.floor(x0) + 1), b = Math.min(w2, Math.ceil(x1) - 1);
           for (let px = a; px < b; px++) {
-            const t0 = o.sec.start_sec + (px - x0) / zoom.pps, t1 = t0 + 1 / zoom.pps;
+            const t0 = o.src0 + (px - x0) / zoom.pps, t1 = t0 + 1 / zoom.pps;
             let i0 = Math.floor(t0 * per), i1 = Math.max(i0 + 1, Math.ceil(t1 * per)), m = 0;
             for (let i = i0; i < i1 && i < pk.length; i++) if (pk[i] > m) m = pk[i];
             const hh = Math.max(0.5, Math.sqrt(m / 255) * amp);
@@ -1375,8 +1386,8 @@
       const n = o.beats.length, bpb = s.beats_per_bar || 4;
       const every = [1, 2, 4, 8, 16, 32, 64].find(m => m * bs * zoom.pps >= 8) || 64;
       for (let k = 0; k < n; k++) {
-        const t = o.start + (o.beats[k] - o.sec.start_sec), x = X(t);
-        const next = k + 1 < n ? X(o.start + (o.beats[k + 1] - o.sec.start_sec)) : x + bs * zoom.pps;
+        const t = o.start + (o.beats[k] - o.src0), x = X(t);
+        const next = k + 1 < n ? X(o.start + (o.beats[k + 1] - o.src0)) : x + bs * zoom.pps;
         const bar = o.bar + k;
         if (x > x0 + 1 && x < x1 - 1 && x >= 0 && x <= w2 && (bar - 1) % every === 0) { h.fillStyle = C.bar; h.fillRect(Math.round(x), 0, 1, H); }
         const bw = (next - x) / bpb;
@@ -1393,8 +1404,8 @@
       const x0 = X(o.start), x1 = X(o.start + o.secs); if (x1 < 0 || x0 > w2) return;
       for (let k = 0; k < o.beats.length; k++) {
         if (Math.floor((o.bar + k - 1) / 4) % 2 !== 1) continue;
-        const a = Math.max(x0, X(o.start + (o.beats[k] - o.sec.start_sec)));
-        const b2 = k + 1 < o.beats.length ? X(o.start + (o.beats[k + 1] - o.sec.start_sec)) : x1;
+        const a = Math.max(x0, X(o.start + (o.beats[k] - o.src0)));
+        const b2 = k + 1 < o.beats.length ? X(o.start + (o.beats[k + 1] - o.src0)) : x1;
         h.fillRect(a, 0, Math.min(b2, x1) - a, H);
       }
     });
@@ -1502,15 +1513,71 @@
     const o = L.find(o => t >= o.start && t < o.start + o.secs) || L[L.length - 1];
     if (!o) return null;
     // snap to the beat grid of the block's own audio
-    const src = o.sec.start_sec + (t - o.start), off = V.song.offset_ms / 1000 * (V.song.bpm / playBpm());
+    const src = o.src0 + (t - o.start), off = V.song.offset_ms / 1000 * (V.song.bpm / playBpm());
     const snapped = off + Math.round((src - off) / beat) * beat;
-    t = Math.max(o.start, Math.min(o.start + o.secs - 0.01, o.start + (snapped - o.sec.start_sec)));
+    t = Math.max(o.start, Math.min(o.start + o.secs - 0.01, o.start + (snapped - o.src0)));
     return Math.max(0, t);
   }
   function seekTo(t) {
     const L = layout(); const o = L.find(o => t >= o.start && t < o.start + o.secs); if (!o) return;
     send({ type: 'Seek', block: o.i, frame: Math.max(0, Math.round((t - o.start) * V.song.sample_rate)) });
   }
+  // Cut a section: drag either end of its block in the section strip (like cutting in
+  // Ableton). Snaps to the beat (Alt: fine). Everything after it closes up; double-click
+  // the edge to put the cut back.
+  let cutDrag = null;
+  function cutTarget(e) {
+    if (!V || !V.song) return null;
+    const r = cvTop.getBoundingClientRect(), y = e.clientY - r.top, x = e.clientX - r.left;
+    if (y <= RULER_H) return null;
+    // Just left of where two blocks meet: the end of the one before; just right: the
+    // start of the one after.
+    for (const o of layout()) {
+      const x0 = X(o.start), x1 = X(o.start + o.secs);
+      if (x <= x1 && x >= x1 - 6 && !o.b.fade_out) return { o, side: 1 };
+      if (x > x0 && x <= x0 + 6 && x1 - x0 > 16) return { o, side: 0 };
+    }
+    return null;
+  }
+  function applyCut(e) {
+    const d = cutDrag, o = d.o, b = blocks[o.i], beat = 60 / playBpm();
+    const dx = (e.clientX - d.x) / zoom.pps / beat; // beats dragged
+    const q = e.altKey ? 1 / 16 : 1, sn = v => Math.max(0, Math.round(v / q) * q);
+    const full = o.sec.secs / beat, cut = [...d.cut];
+    cut[d.side] = sn(d.side === 0 ? d.cut[0] + dx : d.cut[1] - dx);
+    cut[d.side] = Math.min(cut[d.side], Math.max(0, full - cut[1 - d.side] - 1)); // at least a beat stays
+    blocks[o.i] = { ...b, cut, cut_secs: null };
+    d.moved = true; dirty = true;
+  }
+  cvTop.addEventListener('pointerdown', e => {
+    if (!V || !V.song || e.button !== 0) return;
+    const c = cutTarget(e); if (!c) return;
+    e.preventDefault(); e.stopImmediatePropagation(); cvTop.setPointerCapture(e.pointerId);
+    const b = blocks[c.o.i];
+    cutDrag = { ...c, x: e.clientX, cut: b.cut ? [...b.cut] : [0, 0], before: blocks.map(x => ({ ...x, muted: [...x.muted], trims: copyTrims(x) })) };
+  }, true);
+  cvTop.addEventListener('pointermove', e => {
+    if (cutDrag) { applyCut(e); e.stopImmediatePropagation(); cvTop.style.cursor = 'ew-resize'; return; }
+    if (scrub == null && e.buttons === 0 && cutTarget(e)) { cvTop.style.cursor = 'col-resize'; e.stopImmediatePropagation(); }
+  }, true);
+  cvTop.addEventListener('pointerup', e => {
+    if (!cutDrag) return;
+    e.stopImmediatePropagation();
+    const d = cutDrag; cutDrag = null;
+    const nb = blocks; blocks = d.before; // commit() records the undo step from the state before the drag
+    if (d.moved && JSON.stringify(strip(nb)) !== JSON.stringify(strip(d.before))) {
+      commit(nb.map(b => ({ ...b })));
+      const c = nb[d.o.i].cut, n = c[0] + c[1];
+      if (n > 0) toast(`${nb[d.o.i].section}: ${+n.toFixed(2)} beat${n === 1 ? '' : 's'} cut. Double-click the edge to put it back.`, 4000);
+    } else dirty = true;
+  }, true);
+  cvTop.addEventListener('dblclick', e => {
+    const c = cutTarget(e); if (!c) return;
+    const b = blocks[c.o.i]; if (!b.cut || !b.cut[c.side]) return;
+    e.stopImmediatePropagation();
+    const nb = blocks.map(x => ({ ...x })); const cut = [...b.cut]; cut[c.side] = 0;
+    nb[c.o.i] = { ...b, cut, cut_secs: null }; commit(nb);
+  }, true);
   cvTop.addEventListener('pointerdown', e => {
     if (!V || !V.song || e.button !== 0) return;
     const y = e.clientY - cvTop.getBoundingClientRect().top;

@@ -235,11 +235,29 @@ pub struct ArrItem {
     /// in this block's key already (when this block comes next as planned).
     #[serde(default)]
     pub lift: u64,
+    /// Frames cut off the section's start and end for this block (like cutting a beat out
+    /// in Ableton): the block plays only what's left, and the next block follows straight
+    /// on, with no gap. Muted tracks, trims, the fade-out and frame positions in the block
+    /// all count from where the block now starts.
+    #[serde(default)]
+    pub cut: (u64, u64),
 }
 
 impl ArrItem {
     pub fn new(section: usize) -> Self {
-        ArrItem { section, muted_stems: vec![], trims: vec![], fade_out: None, semis: 0, lift: 0 }
+        ArrItem { section, muted_stems: vec![], trims: vec![], fade_out: None, semis: 0, lift: 0, cut: (0, 0) }
+    }
+    /// The part of its section this block plays: (first source frame, length), after cuts.
+    /// Always at least one frame.
+    pub fn span(&self, song: &Song) -> (u64, u64) {
+        let Some(sec) = song.sections.get(self.section) else { return (0, 1) };
+        let len = sec.len();
+        if len == 0 {
+            return (sec.start, 1);
+        }
+        let a = self.cut.0.min(len - 1);
+        let b = self.cut.1.min(len - a - 1);
+        (sec.start + a, len - a - b)
     }
 }
 
