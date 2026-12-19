@@ -813,7 +813,26 @@ impl Engine {
                 g *= t.gain(self.fpos);
             }
         }
+        // A silenced piece (the gain glides, so it fades in 5 ms); a pasted piece over it wins.
+        let f = self.fpos;
+        if it.pieces.iter().any(|p| p.stem == i && p.src.is_none() && f >= p.start && f < p.end)
+            && !it.pieces.iter().any(|p| p.stem == i && p.src.is_some() && f >= p.start && f < p.end)
+        {
+            return 0.0;
+        }
         g
+    }
+
+    /// A piece pasted on this track here: where it reads from, and how much of it is heard
+    /// (it crossfades in and out over 5 ms so its edges never click).
+    #[inline]
+    fn pasted(&self, i: usize) -> Option<(u64, f32)> {
+        let f = self.fpos;
+        let p = self.arr.items[self.item].pieces.iter().find(|p| p.stem == i && p.src.is_some() && f >= p.start && f < p.end)?;
+        let (pos, len) = (f - p.start, p.end - p.start);
+        let fade = ((0.005 * self.sr) as u64).min(len / 2).max(1);
+        let w = (pos as f32 / fade as f32).min((len - pos) as f32 / fade as f32).min(1.0);
+        Some((p.src.unwrap_or(0) + pos, w))
     }
 
     fn snap_gains(&mut self) {
@@ -1096,6 +1115,11 @@ impl Engine {
                         r = pr * (1.0 - pre_x) + r * pre_x;
                     }
                 }
+                if let Some((ps, w)) = self.pasted(i) {
+                    let (pl, pr) = if Some(i) == self.song.guide_stem { self.stems[i].frame(ps) } else { self.stem_frame(i, ps, semis) };
+                    l = l * (1.0 - w) + pl * w;
+                    r = r * (1.0 - w) + pr * w;
+                }
                 let (ol, or) = (l * gg, r * gg);
                 let pk = ol.abs().max(or.abs());
                 if pk > self.peaks[i] {
@@ -1277,6 +1301,36 @@ mod tests {
         assert_eq!(out[0][22499], 23999.0);
         assert_eq!(out[0][22550], 0.0, "and the song ends 1500 frames sooner");
         assert!(e.snapshot().finished);
+    }
+
+    #[test]
+    fn pieces_of_a_track_can_be_silenced_or_play_audio_from_elsewhere() {
+        // Block A (0..8000): 1000..2000 silenced; 3000..4000 plays C's audio from 16000 (a
+        // piece pasted there); 5000..6000 silenced with 5000..5500 pasted over it from 20000.
+        use crate::model::Piece;
+        let mut e = rig(None);
+        let mut arr = e.arrangement().clone();
+        arr.items[0].pieces = vec![
+            Piece { stem: 0, start: 1000, end: 2000, src: None, muted: false },
+            Piece { stem: 0, start: 3000, end: 4000, src: Some(16000), muted: false },
+            Piece { stem: 0, start: 5000, end: 6000, src: None, muted: false },
+            Piece { stem: 0, start: 5000, end: 5500, src: Some(20000), muted: false },
+        ];
+        e.swap_arrangement(&mut arr, 0);
+        e.handle(Command::Play);
+        let out = run(&mut e, 8000);
+        assert_eq!(out[0][900], 900.0, "before the piece: as recorded");
+        assert!(out[0][1500].abs() < 0.01, "silenced piece: {}", out[0][1500]);
+        assert!((out[0][2500] - 2500.0).abs() < 0.01, "back after it: {}", out[0][2500]);
+        assert!((out[0][3500] - 16500.0).abs() < 0.01, "the pasted piece plays its own source: {}", out[0][3500]);
+        assert!(out[0][3001] < 3001.0 + (16001.0 - 3001.0) * 0.5, "it fades in, no jump");
+        assert!((out[0][4100] - 4100.0).abs() < 0.01, "and the track carries on after it");
+        assert!((out[0][5200] - 20200.0).abs() < 0.01, "a pasted piece wins over a silenced one: {}", out[0][5200]);
+        assert!(out[0][5800].abs() < 0.01, "the rest stays silent: {}", out[0][5800]);
+        // A piece on a track that doesn't exist is refused.
+        let mut bad = e.arrangement().clone();
+        bad.items[0].pieces = vec![Piece { stem: 5, start: 0, end: 10, src: None, muted: false }];
+        assert!(bad.validate(e.song()).is_err());
     }
 
     #[test]

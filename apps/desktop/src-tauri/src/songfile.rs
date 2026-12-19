@@ -3,7 +3,7 @@
 //! bar number and name, so they survive a change of sample rate.
 
 use crate::decode::is_audio;
-use rig_engine::{ArrItem, Arrangement, GuideCall, Route, Section, Song, StemInfo, Trim};
+use rig_engine::{ArrItem, Arrangement, GuideCall, Piece, Route, Section, Song, StemInfo, Trim};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -57,6 +57,23 @@ pub struct Block {
     /// intro); "" = no call, just the click.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub guide: Option<String>,
+    /// Pieces of single tracks edited in this block (select part of a clip on the Edit page).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pieces: Vec<PieceSpec>,
+}
+
+/// A piece of one track inside a block, in beats from the block's start: muted, deleted,
+/// or pasted (playing that track's own audio from `src`, in beats from the top of the
+/// song's audio).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct PieceSpec {
+    pub track: String,
+    pub from: f64,
+    pub to: f64,
+    /// "mute", "delete" or "paste".
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub src: Option<f64>,
 }
 
 fn no_cut(c: &[f64; 2]) -> bool {
@@ -980,12 +997,27 @@ impl SongFile {
                     .collect();
                 let semis = b.semis.clamp(-11, 11);
                 let lift = ((b.lift.max(0.0) * beat).round() as u64).min(len);
+                let at_beat = |beats: f64| if beats.is_finite() { (beats.max(0.0) * beat).round() as u64 } else { 0 };
+                let pieces = b
+                    .pieces
+                    .iter()
+                    .filter_map(|p| {
+                        let stem = self.stems.iter().position(|s| s.name == p.track)?;
+                        let (start, end) = (at_beat(p.from).min(len), at_beat(p.to).min(len));
+                        let src = match p.kind.as_str() {
+                            "paste" => Some(Some(at_beat(p.src?))),
+                            "mute" | "delete" => Some(None),
+                            _ => None,
+                        }?;
+                        (end > start).then_some(Piece { stem, start, end, src, muted: p.kind == "mute" })
+                    })
+                    .collect();
                 let call = match b.guide.as_deref() {
                     None => GuideCall::Own,
                     Some("") => GuideCall::Off,
                     Some(n) => song.section_index(n).map_or(GuideCall::Own, GuideCall::From),
                 };
-                Some(ArrItem { section, muted_stems, trims, fade_out: None, semis, lift, cut, call })
+                Some(ArrItem { section, muted_stems, trims, fade_out: None, semis, lift, cut, call, pieces })
             })
             .collect();
         let mut arr = if items.is_empty() { Arrangement::linear(&song) } else { Arrangement { items } };
@@ -1236,9 +1268,9 @@ mod tests {
             markers: vec![Marker { name: "Verse".into(), bar: 1, at: None }, Marker { name: "Chorus".into(), bar: 3, at: None }],
             stems: vec![StemFile { file: "Drums.wav".into(), name: "Drums".into(), route: Route::Pair(0), gain: 1.0, muted: false }],
             arrangement: vec![
-                Block { section: "Chorus".into(), muted: vec![], trims: vec![], note: String::new(), semis: 0, lift: 0.0, cut: [0.0; 2], guide: None },
-                Block { section: "Verse".into(), muted: vec!["Drums".into()], trims: vec![], note: String::new(), semis: 0, lift: 0.0, cut: [0.0; 2], guide: None },
-                Block { section: "Missing".into(), muted: vec![], trims: vec![], note: String::new(), semis: 0, lift: 0.0, cut: [0.0; 2], guide: None },
+                Block { section: "Chorus".into(), muted: vec![], trims: vec![], note: String::new(), semis: 0, lift: 0.0, cut: [0.0; 2], guide: None, pieces: vec![] },
+                Block { section: "Verse".into(), muted: vec!["Drums".into()], trims: vec![], note: String::new(), semis: 0, lift: 0.0, cut: [0.0; 2], guide: None, pieces: vec![] },
+                Block { section: "Missing".into(), muted: vec![], trims: vec![], note: String::new(), semis: 0, lift: 0.0, cut: [0.0; 2], guide: None, pieces: vec![] },
             ],
             markers_from: None,
                 transpose: 0,
@@ -1291,6 +1323,22 @@ mod tests {
         sf.arrangement[0].guide = Some("Nowhere".into());
         assert_eq!(sf.build(1000, 20_000).unwrap().1.items[0].call, GuideCall::Own, "a section that's gone: its own call");
         sf.arrangement[0].guide = None;
+        // Pieces: muted, deleted and pasted (beats; 60 BPM at SR 1000). Unknown tracks and
+        // kinds are skipped.
+        sf.arrangement[0].pieces = vec![
+            PieceSpec { track: "Drums".into(), from: 1.0, to: 2.0, kind: "mute".into(), src: None },
+            PieceSpec { track: "Drums".into(), from: 3.0, to: 4.0, kind: "delete".into(), src: None },
+            PieceSpec { track: "Drums".into(), from: 5.0, to: 6.0, kind: "paste".into(), src: Some(0.5) },
+            PieceSpec { track: "Nobody".into(), from: 1.0, to: 2.0, kind: "mute".into(), src: None },
+            PieceSpec { track: "Drums".into(), from: 1.0, to: 2.0, kind: "explode".into(), src: None },
+        ];
+        let p = sf.build(1000, 20_000).unwrap().1.items[0].pieces.clone();
+        assert_eq!(p, vec![
+            Piece { stem: 0, start: 1000, end: 2000, src: None, muted: true },
+            Piece { stem: 0, start: 3000, end: 4000, src: None, muted: false },
+            Piece { stem: 0, start: 5000, end: 6000, src: Some(500), muted: false },
+        ]);
+        sf.arrangement[0].pieces.clear();
         // An old song file (no transition, no ending, no trims) still loads.
         let old: SongFile = serde_json::from_str(r#"{"name":"S","bpm":60,"beats_per_bar":4,"click":false,"markers":[],"stems":[],"arrangement":[{"section":"Verse","muted":[]}]}"#).unwrap();
         assert_eq!(old.transition, Transition::default());

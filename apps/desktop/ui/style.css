@@ -824,3 +824,8 @@ body.live-mode .bar .lcd { display: none }
   .conn, .conn.out, .toast, .toast.out, .drawer, .modal, .modal > *, .keypop, .proposal, .nextsong, #live, #arr, #lvTab { animation-duration: 1ms !important }
   .blk, .ltile, .lset li, .vtabs [role=tab], .pageswitch button, .pbar i { transition: none }
 }
+
+/* Actions for a selected piece of a track (Edit page) */
+.piecebar { position: fixed; z-index: 35; display: flex; gap: 4px; padding: 4px; background: var(--panel); border: 1px solid var(--line-2); border-radius: 9px; box-shadow: 0 6px 24px rgba(0,0,0,.45); animation: fadeUp .14s ease-out }
+.piecebar button { background: var(--raised); color: var(--fg); border: 0; border-radius: 6px; padding: 4px 9px; font: 600 12px -apple-system, system-ui, sans-serif; cursor: pointer }
+.piecebar button:hover { filter: brightness(1.2) }

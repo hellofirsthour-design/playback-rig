@@ -245,6 +245,26 @@ pub struct ArrItem {
     /// section's (a chorus played as the intro gets the intro's call and count), or nothing.
     #[serde(default)]
     pub call: GuideCall,
+    /// Pieces of single tracks edited inside this block, like selecting part of a clip in
+    /// Ableton: silenced (muted or deleted), or playing audio from elsewhere in that
+    /// track (a guide call or FX hit moved or copied here).
+    #[serde(default)]
+    pub pieces: Vec<Piece>,
+}
+
+/// A piece of one track inside a block (frames from the block's start).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Piece {
+    pub stem: usize,
+    pub start: u64,
+    pub end: u64,
+    /// None: the track is silent here. Some(f): the track plays its own audio from source
+    /// frame f on instead (a piece pasted here), replacing what was there.
+    pub src: Option<u64>,
+    /// A silenced piece that was muted rather than deleted (shown greyed out on screen;
+    /// sounds the same).
+    #[serde(default)]
+    pub muted: bool,
 }
 
 /// The guide's call before a block.
@@ -261,7 +281,7 @@ pub enum GuideCall {
 
 impl ArrItem {
     pub fn new(section: usize) -> Self {
-        ArrItem { section, muted_stems: vec![], trims: vec![], fade_out: None, semis: 0, lift: 0, cut: (0, 0), call: GuideCall::Own }
+        ArrItem { section, muted_stems: vec![], trims: vec![], fade_out: None, semis: 0, lift: 0, cut: (0, 0), call: GuideCall::Own, pieces: vec![] }
     }
     /// The part of its section this block plays: (first source frame, length), after cuts.
     /// Always at least one frame.
@@ -326,6 +346,9 @@ impl Arrangement {
             }
             if let Some(t) = it.trims.iter().find(|t| t.stem >= song.stems.len()) {
                 return Err(format!("block {} trims stem {} which doesn't exist", i + 1, t.stem + 1));
+            }
+            if let Some(p) = it.pieces.iter().find(|p| p.stem >= song.stems.len() || p.end <= p.start) {
+                return Err(format!("block {} has a track piece that doesn't fit (track {})", i + 1, p.stem + 1));
             }
             if let Some((_, l)) = it.fade_out {
                 if l == 0 {

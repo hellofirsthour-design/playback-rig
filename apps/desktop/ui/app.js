@@ -70,9 +70,10 @@
   const copyTrims = b => (b.trims || []).map(t => ({ ...t }));
   // A modulated block's key: "+1 · F" (relative to the song's key as played).
   const modLabel = semis => { const s = V && V.song; if (!s || !semis) return ''; return `${semis > 0 ? '+' : ''}${semis} · ${keyName(s.key, (s.transpose || 0) + semis)}`; };
+  const copyPieces = b => (b.pieces || []).map(p => ({ ...p }));
   const copyBlocks = () => blocks.map(b => ({ ...b, muted: [...b.muted], trims: copyTrims(b) }));
-  const strip = bs => bs.map(b => ({ section: b.section, muted: [...b.muted], trims: copyTrims(b), note: b.note || '', semis: b.semis || 0, lift: b.lift || 0, cut: b.cut ? [...b.cut] : [0, 0], guide: b.guide == null ? null : b.guide }));
-  const withUid = bs => bs.map(b => ({ uid: uidSeq++, section: b.section, muted: [...b.muted], trims: copyTrims(b), fade_out: b.fade_out || null, note: b.note || '', semis: b.semis || 0, lift: b.lift || 0, cut: b.cut ? [...b.cut] : [0, 0], cut_secs: b.cut_secs ? [...b.cut_secs] : [0, 0], guide: b.guide == null ? null : b.guide }));
+  const strip = bs => bs.map(b => ({ section: b.section, muted: [...b.muted], trims: copyTrims(b), note: b.note || '', semis: b.semis || 0, lift: b.lift || 0, cut: b.cut ? [...b.cut] : [0, 0], guide: b.guide == null ? null : b.guide, pieces: copyPieces(b) }));
+  const withUid = bs => bs.map(b => ({ uid: uidSeq++, section: b.section, muted: [...b.muted], trims: copyTrims(b), fade_out: b.fade_out || null, note: b.note || '', semis: b.semis || 0, lift: b.lift || 0, cut: b.cut ? [...b.cut] : [0, 0], cut_secs: b.cut_secs ? [...b.cut_secs] : [0, 0], guide: b.guide == null ? null : b.guide, pieces: copyPieces(b) }));
 
   function secColor(name) {
     const n = name.toLowerCase();
@@ -296,7 +297,7 @@
   try { page = localStorage.getItem('rig.page') === 'live' ? 'live' : 'edit'; } catch (e) { /* storage off */ }
   function setPage(pg) {
     page = pg;
-    if (pg === 'live') sel = null; // the Edit page's selected clip can't be changed from Live
+    if (pg === 'live') { sel = null; const pb = document.querySelector('.piecebar'); if (pb) pb.hidden = true; } // the Edit page's selected clip can't be changed from Live
     if (document.activeElement && document.activeElement.closest && document.activeElement.closest('input,select,textarea')) document.activeElement.blur();
     try { localStorage.setItem('rig.page', pg); } catch (e) { /* storage off */ }
     document.body.classList.toggle('live-mode', pg === 'live');
@@ -990,7 +991,7 @@
       ky.onclick = e => { e.stopPropagation(); editKey(d, o.i); };
       const dup = el('button', null, '⧉'); dup.title = 'Play this section twice'; dup.setAttribute('aria-label', 'Duplicate');
       dup.onpointerdown = e => e.stopPropagation();
-      dup.onclick = e => { e.stopPropagation(); const nb = blocks.slice(); nb.splice(o.i + 1, 0, { uid: uidSeq++, section: o.b.section, muted: [...o.b.muted], trims: copyTrims(o.b), note: '', semis: o.b.semis || 0, lift: 0, cut: o.b.cut ? [...o.b.cut] : [0, 0], cut_secs: o.b.cut_secs ? [...o.b.cut_secs] : [0, 0], guide: o.b.guide == null ? null : o.b.guide }); commit(nb); };
+      dup.onclick = e => { e.stopPropagation(); const nb = blocks.slice(); nb.splice(o.i + 1, 0, { uid: uidSeq++, section: o.b.section, muted: [...o.b.muted], trims: copyTrims(o.b), note: '', semis: o.b.semis || 0, lift: 0, cut: o.b.cut ? [...o.b.cut] : [0, 0], cut_secs: o.b.cut_secs ? [...o.b.cut_secs] : [0, 0], guide: o.b.guide == null ? null : o.b.guide, pieces: copyPieces(o.b) }); commit(nb); };
       const x = el('button', null, '✕'); x.title = 'Remove from the arrangement'; x.setAttribute('aria-label', 'Remove');
       x.onpointerdown = e => e.stopPropagation();
       x.onclick = e => { e.stopPropagation(); commit(blocks.filter((_, j) => j !== o.i)); };
@@ -1176,6 +1177,7 @@
       await refresh(v);
       // The app's exact cut lengths (it measures them on the song's own beats).
       const sb = V.song && V.song.blocks;
+      if (typeof updatePieceBar === 'function') updatePieceBar();
       if (sb && sb.length === blocks.length) blocks.forEach((b, i) => { if (sb[i].section === b.section && sb[i].cut && sb[i].cut_secs) { b.cut = [...sb[i].cut]; b.cut_secs = [...sb[i].cut_secs]; } });
       dirty = true;
     }
@@ -1372,7 +1374,7 @@
           const mid = top + 2 + (ch - 2) / 2, amp = (ch - 6) / 2;
           const a = Math.max(0, Math.floor(x0) + 1), b = Math.min(w2, Math.ceil(x1) - 1);
           for (let px = a; px < b; px++) {
-            const t0 = o.src0 + (px - x0) / zoom.pps, t1 = t0 + 1 / zoom.pps;
+            const t0 = srcAt(o, st.name, (px - x0) / zoom.pps), t1 = t0 + 1 / zoom.pps;
             let i0 = Math.floor(t0 * per), i1 = Math.max(i0 + 1, Math.ceil(t1 * per)), m = 0;
             for (let i = i0; i < i1 && i < pk.length; i++) if (pk[i] > m) m = pk[i];
             const hh = Math.max(0.5, Math.sqrt(m / 255) * amp);
@@ -1399,7 +1401,21 @@
           h.fillStyle = 'rgba(236,236,236,.7)'; h.fillRect(xs - 2, top, 5, 5); h.fillRect(xe - 3, top, 5, 5);
         }
         if (off && x1 - x0 > 50) { h.fillStyle = C.dim; h.font = '10px -apple-system, system-ui, sans-serif'; h.fillText(laneOff ? '' : 'off', x0 + 6, top + 13); }
-        if (sel && sel.block === o.i && sel.stem === r) { h.strokeStyle = C.fg; h.lineWidth = 1.5; h.strokeRect(x0 + 1.5, top + 0.5, x1 - x0 - 3, ch); }
+        // Pieces of this track: deleted (empty), muted (shaded, "muted"), pasted (outlined).
+        const bpx = beatSec() * zoom.pps;
+        (o.b.pieces || []).filter(p => p.track === st.name).forEach(p => {
+          const a = Math.max(x0 + 1, x0 + p.from * bpx), z = Math.min(x1 - 1, x0 + p.to * bpx); if (z <= a) return;
+          if (p.kind === 'paste') { h.strokeStyle = C.fg; h.lineWidth = 1; h.setLineDash([3, 2]); h.strokeRect(a + 0.5, top + 0.5, z - a - 1, ch - 1); h.setLineDash([]); return; }
+          h.fillStyle = p.kind === 'mute' ? C.shade : C.lanes; h.fillRect(a, top, z - a, ch);
+          if (p.kind === 'mute' && z - a > 40) { h.fillStyle = C.dim; h.font = '10px -apple-system, system-ui, sans-serif'; h.fillText('muted', a + 4, top + 13); }
+        });
+        if (sel && sel.block === o.i && sel.stem === r && sel.to != null) {
+          const a = x0 + sel.from * bpx, z = x0 + sel.to * bpx;
+          h.fillStyle = 'rgba(255,255,255,.16)'; h.fillRect(a, top, z - a, ch); h.strokeStyle = C.fg; h.lineWidth = 1.5; h.strokeRect(a + 0.5, top + 0.5, z - a - 1, ch - 1);
+        } else if (sel && sel.block === o.i && sel.stem === r && sel.at != null) {
+          const a = x0 + sel.at * bpx; h.fillStyle = C.fg; h.fillRect(Math.round(a) - 1, top, 2, ch);
+          h.strokeStyle = C.fg; h.lineWidth = 1.5; h.strokeRect(x0 + 1.5, top + 0.5, x1 - x0 - 3, ch);
+        } else if (sel && sel.block === o.i && sel.stem === r) { h.strokeStyle = C.fg; h.lineWidth = 1.5; h.strokeRect(x0 + 1.5, top + 0.5, x1 - x0 - 3, ch); }
       });
     });
     // A block that fades out (the song's ending): a ramp over every lane.
@@ -1529,6 +1545,110 @@
     commit(nb); return true;
   }
 
+  /* ---------- pieces of a track (select part of a clip, like Ableton) ---------- */
+  // Drag across a clip to select a piece of that track; then mute (M or 0), delete
+  // (Backspace), copy / cut (⌘C / ⌘X), duplicate (⌘D), or click a spot on the same track
+  // (any section) and paste (⌘V). Everything is in beats from the block's start.
+  let pieceDrag = null, clip = null; // clip: { track, len, src } copied piece
+  const blockBeats = o => o.secs / beatSec();
+  function beatIn(e, o, snapIt, alt) {
+    const t = (zoom.scroll + (e.clientX - cvLanes.getBoundingClientRect().left) / zoom.pps - o.start) / beatSec();
+    const q = (alt != null ? alt : e.altKey) ? 1 / 16 : 1;
+    return Math.max(0, Math.min(blockBeats(o), snapIt ? Math.round(t / q) * q : t));
+  }
+  // Where a track reads from at `sec` seconds into a block (through any piece pasted there).
+  function srcAt(o, track, sec) {
+    const b = sec / beatSec();
+    const p = (o.b.pieces || []).find(p => p.track === track && p.kind === 'paste' && b >= p.from && b < p.to);
+    return p ? (p.src + (b - p.from)) * beatSec() : o.src0 + sec;
+  }
+  // Take [from, to) of a track out of a block's pieces (cutting pieces that overlap it).
+  function carve(pieces, track, from, to) {
+    const out = [];
+    for (const p of pieces) {
+      if (p.track !== track || p.to <= from || p.from >= to) { out.push(p); continue; }
+      if (p.from < from) out.push({ ...p, to: from });
+      if (p.to > to) out.push({ ...p, from: to, src: p.kind === 'paste' ? p.src + (to - p.from) : p.src });
+    }
+    return out;
+  }
+  function editPieces(bi, fn, msg) {
+    const nb = copyBlocks(); nb.forEach(b => { b.pieces = copyPieces(b); });
+    nb[bi].pieces = fn(nb[bi].pieces || []);
+    commit(nb); if (msg) toast(msg, 3500);
+  }
+  const selTrack = () => (sel && V && V.song && V.song.stems[sel.stem] ? V.song.stems[sel.stem].name : null);
+  const selBlock = () => (sel ? layout()[sel.block] : null);
+  function pieceMute() {
+    const o = selBlock(), tr = selTrack(); if (!o || !tr || sel.to == null) return false;
+    const ps = (o.b.pieces || []).filter(p => p.track === tr && p.kind === 'mute');
+    // Already muted all the way across: unmute it.
+    let covered = 0; ps.forEach(p => { covered += Math.max(0, Math.min(p.to, sel.to) - Math.max(p.from, sel.from)); });
+    if (covered >= sel.to - sel.from - 1e-6) editPieces(sel.block, list => carve(list, tr, sel.from, sel.to), `${tr}: unmuted.`);
+    else editPieces(sel.block, list => [...carve(list, tr, sel.from, sel.to), { track: tr, from: sel.from, to: sel.to, kind: 'mute' }], `${tr}: piece muted. M again unmutes it.`);
+    return true;
+  }
+  function pieceDelete() {
+    const tr = selTrack(); if (!tr || sel.to == null) return false;
+    editPieces(sel.block, list => [...carve(list, tr, sel.from, sel.to), { track: tr, from: sel.from, to: sel.to, kind: 'delete' }], `${tr}: piece deleted. ⌘Z brings it back.`);
+    return true;
+  }
+  function pieceCopy(cut) {
+    const o = selBlock(), tr = selTrack(); if (!o || !tr || sel.to == null) return false;
+    clip = { track: tr, len: sel.to - sel.from, src: srcAt(o, tr, sel.from * beatSec()) / beatSec() };
+    if (cut) editPieces(sel.block, list => [...carve(list, tr, sel.from, sel.to), { track: tr, from: sel.from, to: sel.to, kind: 'delete' }]);
+    toast(`${cut ? 'Cut' : 'Copied'} ${+clip.len.toFixed(2)} beat${clip.len === 1 ? '' : 's'} of ${tr}. Click a spot on ${tr} and press ⌘V.`, 4500);
+    updatePieceBar(); return true;
+  }
+  function piecePaste(at, bi) {
+    const tr = selTrack(); if (!clip || !tr) return false;
+    if (clip.track !== tr) { toast(`That's ${clip.track} audio. Paste it on the ${clip.track} track.`); return true; }
+    const L = layout(), o = L[bi]; if (!o) return true;
+    const to = Math.min(blockBeats(o), at + clip.len); if (to - at < 1 / 32) { toast('No room there. Pick a spot earlier in the section.'); return true; }
+    const src = clip.src;
+    editPieces(bi, list => [...carve(list, tr, at, to), { track: tr, from: at, to, kind: 'paste', src }], to - at < clip.len - 1e-6 ? `Pasted. The end didn't fit in ${o.b.section}.` : null);
+    sel = { block: bi, stem: sel.stem, from: at, to }; dirty = true; updatePieceBar();
+    return true;
+  }
+  function pieceDuplicate() {
+    if (!sel || sel.to == null) return false;
+    const o = selBlock(), tr = selTrack(); if (!o || !tr) return false;
+    clip = { track: tr, len: sel.to - sel.from, src: srcAt(o, tr, sel.from * beatSec()) / beatSec() };
+    return piecePaste(sel.to, sel.block);
+  }
+  // A small bar of actions beside the selected piece.
+  const pieceBar = el('div', 'piecebar'); pieceBar.hidden = true; document.body.append(pieceBar);
+  function updatePieceBar() {
+    const ok = page === 'edit' && sel && V && V.song && (sel.to != null || (sel.at != null && clip && clip.track === selTrack()));
+    if (!ok) { pieceBar.hidden = true; return; }
+    const o = selBlock(), R = rows().find(r => r.kind === 'stem' && r.i === sel.stem); if (!o || !R) { pieceBar.hidden = true; return; }
+    pieceBar.innerHTML = '';
+    const b = (t, k, fn) => { const x = el('button', null, t); x.title = k; x.onpointerdown = e => e.stopPropagation(); x.onclick = e => { e.stopPropagation(); fn(); }; pieceBar.append(x); };
+    if (sel.to != null) {
+      b('Mute', 'M', pieceMute); b('Delete', '⌫', pieceDelete); b('Copy', '⌘C', () => pieceCopy(false)); b('Cut', '⌘X', () => pieceCopy(true)); b('Duplicate', '⌘D', pieceDuplicate);
+    } else b(`Paste ${clip.track}`, '⌘V', () => piecePaste(sel.at, sel.block));
+    const r = cvLanes.getBoundingClientRect(), x = r.left + X(o.start) + (sel.to != null ? sel.from : sel.at) * beatSec() * zoom.pps;
+    pieceBar.style.left = Math.max(8, Math.min(window.innerWidth - 380, x)) + 'px';
+    pieceBar.style.top = Math.max(8, r.top + R.y - 30) + 'px';
+    pieceBar.hidden = false;
+  }
+  cvLanes.addEventListener('pointerdown', e => {
+    if (e.button !== 0 || lanesScrub || trimDrag || !V || !V.song) return;
+    const { o, y } = hit(e, cvLanes); if (!o) return;
+    const row = rows().find(r => y >= r.y && y < r.y + r.h); if (!row || row.kind !== 'stem') return;
+    pieceDrag = { o, stem: row.i, x: e.clientX, a: beatIn(e, o, false), moved: false, id: e.pointerId };
+  });
+  cvLanes.addEventListener('pointermove', e => {
+    const d = pieceDrag; if (!d || (e.buttons & 1) === 0) return;
+    if (!d.moved && Math.abs(e.clientX - d.x) < 5) return;
+    if (!d.moved) { d.moved = true; try { cvLanes.setPointerCapture(d.id); } catch (er) { /* gone */ } }
+    const q = e.altKey ? 1 / 16 : 1, sn = v => Math.round(v / q) * q;
+    let a = sn(d.a), z = sn(beatIn(e, d.o, false)); if (z < a) [a, z] = [z, a];
+    z = Math.min(z, blockBeats(d.o)); if (z - a < q) z = Math.min(blockBeats(d.o), a + q);
+    sel = { block: d.o.i, stem: d.stem, from: a, to: z }; dirty = true; pieceBar.hidden = true;
+  });
+  cvLanes.addEventListener('pointerup', () => { if (pieceDrag && pieceDrag.moved) { suppressClick = true; updatePieceBar(); } pieceDrag = null; });
+
   if (typeof window.__rigTest === 'function') window.__rigTest({ layout, X, rows }); // UI tests only
 
   function hit(e, cv) {
@@ -1649,13 +1769,14 @@
     if (suppressClick) { suppressClick = false; return; }
     const { o, y } = hit(e, cvLanes); if (!o) return;
     const row = rows().find(r => y >= r.y && y < r.y + r.h);
-    if (row && row.kind === 'stem') { sel = { block: o.i, stem: row.i }; dirty = true; }
+    if (row && row.kind === 'stem') { sel = { block: o.i, stem: row.i, at: beatIn(e, o, true) }; dirty = true; updatePieceBar(); }
   });
   cvLanes.addEventListener('dblclick', e => {
     const { o, y } = hit(e, cvLanes); const row = rows().find(r => y >= r.y && y < r.y + r.h); const st = row && row.kind === 'stem' && V.song.stems[row.i];
     if (o && st) toggleClip(o.i, st.name);
   });
   function onWheel(e) {
+    pieceBar.hidden = true;
     const L = layout();
     if (e.ctrlKey || e.metaKey) {
       e.preventDefault();
@@ -2122,6 +2243,14 @@
     // A held key repeats: transport keys act once per press.
     if (e.repeat && /^( |n|N|r|R|v|V|l|L|ArrowRight|[0-9]|Escape)$/.test(k)) return;
     if ((e.metaKey || e.ctrlKey) && (k === 'z' || k === 'Z')) { e.preventDefault(); doUndo(); return; }
+    // Pieces of a track (Edit page): copy, cut, paste, duplicate.
+    if ((e.metaKey || e.ctrlKey) && page === 'edit' && sel && !e.altKey) {
+      const kk = k.toLowerCase();
+      if (kk === 'c' && sel.to != null && !String(window.getSelection && window.getSelection()).length) { e.preventDefault(); pieceCopy(false); return; }
+      if (kk === 'x' && sel.to != null) { e.preventDefault(); pieceCopy(true); return; }
+      if (kk === 'd' && sel.to != null) { e.preventDefault(); pieceDuplicate(); return; }
+      if (kk === 'v' && clip) { e.preventDefault(); piecePaste(sel.to != null ? sel.from : (sel.at || 0), sel.block); return; }
+    }
     if (e.metaKey || e.ctrlKey || e.altKey) return;
     if (k === ' ') { e.preventDefault(); send({ type: 'PlayStop' }); }
     else if (k === 'n' || k === 'N' || (k === 'ArrowRight' && !e.target.closest('.vfader,[role=slider]'))) send({ type: 'Next' });
@@ -2131,6 +2260,8 @@
     else if (k === 'f' || k === 'F') { zoom.follow = !zoom.follow; renderStatus(); }
     else if (k === '=' || k === '+') zoomBy(1.5);
     else if (k === '-') zoomBy(1 / 1.5);
+    else if ((k === '0' || k === 'm' || k === 'M') && page === 'edit' && sel && sel.to != null && V.song && V.song.stems[sel.stem]) pieceMute();
+    else if ((k === 'Backspace' || k === 'Delete') && page === 'edit' && sel && sel.to != null && V.song && V.song.stems[sel.stem]) pieceDelete();
     else if (k === '0' && page === 'edit' && sel && V.song && V.song.stems[sel.stem]) toggleClip(sel.block, V.song.stems[sel.stem].name);
     else if ((k === 'Backspace' || k === 'Delete') && page === 'edit' && sel && V.song && V.song.stems[sel.stem]) { if (!clearTrim(sel.block, V.song.stems[sel.stem].name)) toast('That clip isn\'t trimmed.'); }
     else if (k === 'Escape') {
@@ -2138,6 +2269,7 @@
       if (snap && snap.pending != null) send({ type: 'CancelJump' });
       else if (V && V.jump_to != null) cutTo(V.jump_to);
       else if (anyDrawer()) Object.values(drawers).forEach(d => { $(d).hidden = true; });
+      else if (page === 'edit' && sel) { sel = null; pieceBar.hidden = true; dirty = true; }
       else send({ type: 'CancelJump' });
     }
     else if (/^[1-9]$/.test(k) && blocks[+k - 1]) send({ type: 'Goto', block: +k - 1 });
